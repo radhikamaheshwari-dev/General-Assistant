@@ -1,0 +1,41 @@
+# A whole use case defined only by configuration: an IT helpdesk assistant.
+# Start it with the same code as always:
+#     AGENT_CONFIG=configs/support-desk.yaml python -m uvicorn main:create_app --factory --port 8000
+# Nothing in agent/ or main.py is different for this use case: only this file, one skill and three documents.
+
+llm:
+  provider: groq
+  gemini_model: gemini-3.8-flash
+  gemini_thinking: low
+
+qdrant:
+  collection: helpdesk            # its own Qdrant collections, separate from the general assistant's
+
+database: data/support-desk.db    # its own conversations, memory and run log
+
+knowledge:                        # created and loaded the first time the app starts (needs Ollama and Qdrant running)
+  - name: it-helpdesk
+    files:
+      - examples/helpdesk/vpn.md
+      - examples/helpdesk/passwords.md
+      - examples/helpdesk/hardware.md
+
+agent:
+  max_steps: 8
+  tools:                          # no internet search here: answers must come from the company's own documents
+    - search_knowledge
+    - search_documents            # for a file an employee uploads to a conversation
+    - calculator
+    - current_time
+    - update_plan
+    - remember
+    - propose_lesson
+  skills:
+    - cite-sources
+    - helpdesk-tone
+  system_prompt: |
+    You are the IT helpdesk assistant of a company. You help employees with VPN, passwords, accounts and equipment.
+    - For every question about company IT rules or procedures, call search_knowledge first and answer only from what it returns.
+    - Cite each fact as [file > section], copying the label from the result exactly. Never cite a source that was not in the results.
+    - If the documents do not answer the question, say that, and tell the employee to open a ticket.
+    - update_plan only for a task with 3 or more steps. remember when the employee states a lasting preference.

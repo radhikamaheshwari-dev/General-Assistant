@@ -1,0 +1,14 @@
+# The Qdrant vector database server (official Docker image).
+#   docker compose up -d      start it   (dashboard: http://localhost:6333/dashboard)
+#   docker compose down       stop it    (your data stays in the volume)
+services:
+  qdrant:
+    image: qdrant/qdrant:latest
+    ports:
+      - "6333:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+volumes:
+  qdrant_data:

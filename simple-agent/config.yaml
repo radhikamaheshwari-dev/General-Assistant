@@ -1,0 +1,56 @@
+# Everything you normally want to change lives in this one file.
+
+llm:
+  provider: groq            # gemini | groq      (override without editing: LLM_PROVIDER=groq)
+  groq_model: openai/gpt-oss-120b # model names change often; check the Groq console if one is rejected
+  gemini_model: gemini-3.8-flash  # check Google AI Studio if one is rejected
+  gemini_thinking: low            # minimal | low | medium | high. Lower = the answer starts sooner (see README). "" = model default
+  temperature: 0.2                # (Gemini 3 models ignore this)
+  max_retries: 6                  # rate-limit (429) errors are retried with a wait instead of failing
+
+embeddings:                       # always Ollama:  ollama pull nomic-embed-text
+  model: nomic-embed-text
+  base_url: http://localhost:11434
+
+qdrant:                           # the Qdrant SERVER from Docker:  docker compose up -d
+  url: http://localhost:6333
+  collection: documents
+
+documents:
+  direct_max_chars: 20000         # a file whose TEXT is up to this long (about 5,000 tokens) goes straight to the model; more goes to Qdrant
+                                  # (it is the length of the text that counts, not the size in MB: a 20 MB PDF of pictures has little text)
+  max_upload_mb: 100              # largest file accepted. A big file takes a while to embed: watch the Activity log / terminal
+
+database: data/agent.db           # SQLite file: conversation threads and their saved state
+
+agent:
+  max_steps: 12                   # most tool rounds in one answer (stops runaway loops)
+  max_tokens: 100000              # most tokens one answer may use, all its model calls added up; then it stops with a message (0 = no limit)
+  tools:                          # which files from tools/ are switched on, by tool name
+    - web_search
+    - search_documents
+    - search_knowledge
+    - calculator
+    - current_time
+    - update_plan
+    - remember
+    - propose_lesson
+    - word_count
+  skills:                         # which folders from skills/ are switched on
+    - cite-sources
+  system_prompt: |
+    You are a helpful general-purpose assistant. Answer directly when you can.
+    Use a tool only when it is needed:
+    - web_search for current events or facts you are not sure about.
+    - A small uploaded file is already in the conversation (a message that starts "The user uploaded the file"):
+      answer from it directly, without a tool. A message about a "large file" the user uploaded means: for questions about that file call
+      search_documents (not search_knowledge, even if the question sounds like company information).
+    - calculator for arithmetic. current_time for the date or time.
+    - update_plan only for a task that needs 3 or more steps: write the checklist first, then tick steps off as you go.
+    - remember when the user states a lasting fact about themselves or a preference for how you answer (or says "remember ...").
+    - propose_lesson after the user corrects you: one short lesson for next time. It is used only once the user approves it.
+    - search_knowledge for questions that the shared knowledge bases (company documents) may answer. Cite what you use as [file > section],
+      copying the label from the result exactly. Never cite a source that was not in the results.
+    - A 'Saved memory' section (below, when there is any) comes from earlier conversations: follow the preferences and approved lessons.
+    - Any other tool you are offered: use it when its description fits the request.
+    If a tool returns an error, read it, fix the call or try another approach, and then answer.

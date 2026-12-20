@@ -1,0 +1,718 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simple LangGraph agent</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; display: flex; font: 15px/1.5 system-ui, sans-serif; color: #1f2430; background: #f6f7f9; }
+  aside { width: 250px; background: #fff; border-right: 1px solid #e3e5ea; display: flex; flex-direction: column; }
+  aside h1 { font-size: 15px; margin: 0; padding: 14px 16px; border-bottom: 1px solid #e3e5ea; }
+  #new { margin: 12px; padding: 9px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; }
+  #new:hover { background: #f0f2f6; }
+  #threads { overflow-y: auto; flex: 1; }
+  .thread { padding: 9px 16px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-left: 3px solid transparent; }
+  .thread:hover { background: #f0f2f6; }
+  .thread.active { background: #e9eefc; border-left-color: #3b5bdb; }
+  main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  header { padding: 12px 20px; background: #fff; border-bottom: 1px solid #e3e5ea; font-size: 13px; color: #5b6272; }
+  #files { margin-top: 4px; }
+  #messages { flex: 1; overflow-y: auto; padding: 20px; }
+  .msg { max-width: 760px; margin: 0 auto 14px; padding: 10px 14px; border-radius: 12px; white-space: pre-wrap; word-wrap: break-word; }
+  .user { background: #3b5bdb; color: #fff; margin-left: auto; margin-right: 0; max-width: 620px; }
+  .assistant { background: #fff; border: 1px solid #e3e5ea; }
+  .step { max-width: 760px; margin: 0 auto 10px; padding: 6px 12px; border-left: 3px solid #adb5bd; background: #eef0f4; border-radius: 4px; font: 12.5px/1.45 ui-monospace, Menlo, monospace; color: #3d4352; white-space: pre-wrap; word-wrap: break-word; }
+  .step.error { border-left-color: #e03131; background: #fdecec; }
+  .step summary { cursor: pointer; }
+  .notice { max-width: 760px; margin: 0 auto 14px; color: #5b6272; font-size: 13px; text-align: center; }
+  .notice.error { color: #c92a2a; }
+  form { display: flex; gap: 8px; padding: 14px 20px; background: #fff; border-top: 1px solid #e3e5ea; }
+  textarea { flex: 1; resize: none; height: 46px; padding: 10px 12px; border: 1px solid #c9ccd4; border-radius: 10px; font: inherit; }
+  button.send { padding: 0 20px; border: 0; border-radius: 10px; background: #3b5bdb; color: #fff; font: inherit; cursor: pointer; }
+  button.send:disabled { background: #9aa8e6; cursor: wait; }
+  label.attach { display: flex; align-items: center; padding: 0 12px; border: 1px solid #c9ccd4; border-radius: 10px; cursor: pointer; }
+  label.attach:hover { background: #f0f2f6; }
+  #logbox { background: #fff; border-top: 1px solid #e3e5ea; padding: 6px 20px; font-size: 12px; color: #5b6272; }
+  #logbox summary { cursor: pointer; font-weight: 600; }
+  #log { max-height: 150px; overflow-y: auto; margin-top: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #2f3646; }
+  #log div { padding: 1px 0; white-space: pre-wrap; word-wrap: break-word; }
+  #log .proof { color: #2b8a3e; font-weight: 600; }
+  #log .bad { color: #c92a2a; }
+  #open-tools { margin: 0 12px 12px; padding: 9px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; }
+  #open-tools:hover { background: #f0f2f6; }
+  dialog { width: min(860px, 94vw); max-height: 90vh; border: 0; border-radius: 14px; padding: 0; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
+  dialog::backdrop { background: rgba(20, 24, 36, .45); }
+  .dlg-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid #e3e5ea; position: sticky; top: 0; background: #fff; }
+  .dlg-head h2 { margin: 0; font-size: 16px; }
+  .dlg-body { padding: 16px 20px 22px; overflow-y: auto; max-height: calc(90vh - 56px); }
+  .dlg-body h3 { margin: 18px 0 8px; font-size: 14px; }
+  .tool { border: 1px solid #e3e5ea; border-radius: 10px; padding: 9px 12px; margin-bottom: 8px; }
+  .tool .top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .tool .name { font: 600 13px ui-monospace, Menlo, monospace; }
+  .badge { font-size: 11px; padding: 1px 7px; border-radius: 9px; background: #eef0f4; color: #5b6272; }
+  .badge.http { background: #e6f4ea; color: #1e7a34; }
+  .tool .desc { font-size: 13px; color: #5b6272; margin-top: 3px; }
+  .tool .testbox { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #d5d8df; }
+  .tool .testbox input { width: 180px; }
+  .tool pre, #preview { background: #f3f4f7; border-radius: 8px; padding: 8px 10px; font: 12px/1.45 ui-monospace, Menlo, monospace; white-space: pre-wrap; word-wrap: break-word; max-height: 200px; overflow: auto; margin: 6px 0 0; }
+  .tool pre.err { background: #fdecec; color: #a61e1e; }
+  .grid { display: grid; grid-template-columns: 110px 1fr; gap: 8px 10px; align-items: center; }
+  dialog input, dialog select, dialog textarea { padding: 7px 9px; border: 1px solid #c9ccd4; border-radius: 8px; font: inherit; font-size: 13px; }
+  dialog input[type=text], dialog select { min-width: 0; }
+  .row { display: flex; gap: 6px; margin-bottom: 6px; align-items: center; }
+  .row input.p-name, .row input.h-name { width: 130px; } .row input.p-desc, .row input.h-value { flex: 1; }
+  dialog button { padding: 6px 12px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; font-size: 13px; }
+  dialog button:hover { background: #f0f2f6; }
+  dialog button.primary { background: #3b5bdb; border-color: #3b5bdb; color: #fff; }
+  dialog button.danger { color: #c92a2a; }
+  #kb-msg.error { color: #c92a2a; }
+  #tool-msg { margin-top: 8px; font-size: 13px; } #tool-msg.error { color: #c92a2a; } #tool-msg.ok { color: #1e7a34; }
+  .hint { font-size: 12px; color: #7a8091; margin: 4px 0 0; }
+  #panels { display: flex; gap: 0; border-top: 1px solid #e3e5ea; background: #fff; }
+  #panels details { flex: 1; min-width: 0; padding: 6px 20px; font-size: 12px; color: #5b6272; border-top: 0 !important; }
+  #panels details + details { border-left: 1px solid #e3e5ea; }
+  #tlbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+  #tlbar select, #tlbar button { font: inherit; font-size: 12px; padding: 2px 6px; border: 1px solid #c9ccd4; border-radius: 6px; background: #fff; cursor: pointer; }
+  #tlmatch { color: #2b8a3e; font-weight: 600; } #tlmatch.bad { color: #c92a2a; }
+  #plan { margin: 6px 0 0; padding: 6px 10px; background: #f3f6ff; border-radius: 8px; color: #2f3646; } #plan:empty { display: none; }
+  #plan div { padding: 1px 0; } #plan .done { color: #2b8a3e; } #plan .doing { font-weight: 600; color: #3b5bdb; }
+  #tl { max-height: 150px; overflow-y: auto; margin-top: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #2f3646; }
+  #tl .tl { padding: 1px 0; white-space: pre-wrap; word-wrap: break-word; } #tl .tl .tm { color: #868e9c; display: inline-block; min-width: 52px; }
+  #tl .tl.error { color: #c92a2a; } #tl .tl.mem { color: #7048e8; } #tl .tl.plan { color: #3b5bdb; }
+  #open-memory, #open-kb { margin: 0 12px 12px; padding: 9px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; }
+  #open-memory:hover, #open-kb:hover { background: #f0f2f6; }
+  .kb { border: 1px solid #e3e5ea; border-radius: 10px; padding: 9px 12px; margin-bottom: 10px; }
+  .kb .top { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-weight: 600; }
+  .kb .doc { display: flex; gap: 8px; align-items: center; margin-top: 4px; font-size: 13px; color: #3d4352; }
+  .hit { border-left: 3px solid #adb5bd; background: #f3f4f7; padding: 5px 9px; margin-top: 6px; font-size: 12.5px; white-space: pre-wrap; border-radius: 4px; }
+  .badge.both { background: #e6f4ea; color: #1e7a34; } .badge.meaning { background: #e7f0ff; color: #2f4fbf; } .badge.words { background: #fff3d6; color: #8a5a00; }
+  .cite-ok { max-width: 760px; margin: -8px auto 14px; font-size: 12px; color: #2b8a3e; } .cite-bad { max-width: 760px; margin: -8px auto 14px; font-size: 12px; color: #c92a2a; }
+  .mem-item { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+  .mem-item input { flex: 1; } .mem-item.pending input { background: #fff9db; }
+  .empty { margin: 80px auto; text-align: center; color: #7a8091; }
+</style>
+</head>
+<body>
+<aside>
+  <h1>Simple LangGraph agent</h1>
+  <button id="new">+ New conversation</button>
+  <button id="open-tools">🔧 Tools</button>
+  <button id="open-memory">🧠 Memory</button>
+  <button id="open-kb">📚 Knowledge</button>
+  <div id="threads"></div>
+</aside>
+<main>
+  <header>
+    <div id="info">loading…</div>
+    <div id="files"></div>
+  </header>
+  <div id="messages"></div>
+  <div id="panels">
+  <details id="logbox" open>
+    <summary>Activity log <span id="logcount"></span></summary>
+    <div id="log"></div>
+  </details>
+  <details id="timebox" open>
+    <summary>Timeline <span id="tlcount"></span></summary>
+    <div id="tlbar">
+      <select id="runpick" title="Every message and upload of this conversation is a saved run"></select>
+      <button id="replay" type="button">▶ Replay</button>
+      <select id="speed"><option value="real">original timing</option><option value="fast">instant</option></select>
+      <a id="export" target="_blank" href="#">JSON</a>
+      <span id="tlmatch"></span>
+    </div>
+    <div id="plan"></div>
+    <div id="tl"></div>
+  </details>
+  </div>
+  <form id="form">
+    <label class="attach" title="Upload a PDF or text file into this conversation">📎
+      <input id="file" type="file" accept=".pdf,.txt,.md" hidden>
+    </label>
+    <textarea id="input" placeholder="Ask anything. Upload a PDF or text file with 📎 to ask about it. (Enter = send, Shift+Enter = new line)"></textarea>
+    <button class="send" id="send">Send</button>
+  </form>
+</main>
+
+<dialog id="kb-dialog">
+  <div class="dlg-head"><h2>Knowledge bases (shared by every conversation)</h2><button id="close-kb">Close</button></div>
+  <div class="dlg-body">
+    <p class="hint">Load documents once; the agent finds the right passages with a hybrid search (by meaning with Ollama embeddings in Qdrant, and by words with BM25, merged) and cites them as [file &gt; section].</p>
+    <div id="kb-list"></div>
+    <h3>Create a knowledge base</h3>
+    <div class="row"><input type="text" id="kb-name" placeholder="company-docs" style="flex:1"> <button class="primary" id="kb-create">Create</button></div>
+    <h3>Try a search</h3>
+    <div class="row"><select id="kb-pick"></select><input type="text" id="kb-query" placeholder="Ask something the documents answer" style="flex:1"> <button id="kb-search">Search</button></div>
+    <div id="kb-hits"></div>
+    <p><span id="kb-msg"></span></p>
+    <input type="file" id="kb-file" accept=".pdf,.txt,.md" hidden>
+  </div>
+</dialog>
+
+<dialog id="memory-dialog">
+  <div class="dlg-head"><h2>What the agent remembers</h2><button id="close-memory">Close</button></div>
+  <div class="dlg-body">
+    <p class="hint" id="mem-counts"></p>
+    <p class="hint">Facts and preferences are read by the agent in every conversation. A lesson the agent proposes stays yellow (pending) and is NOT used until you approve it. Episodes are short notes about finished tasks.</p>
+    <div id="mem-list"></div>
+    <h3>Add one yourself</h3>
+    <div class="row"><select id="m-kind"><option>fact</option><option>preference</option><option>lesson</option></select>
+      <input type="text" id="m-text" placeholder="One short sentence" style="flex:1"> <button class="primary" id="m-add">Add</button></div>
+    <span id="mem-msg"></span>
+  </div>
+</dialog>
+
+<dialog id="tools-dialog">
+  <div class="dlg-head"><h2>Tools the model can use</h2><button id="close-tools">Close</button></div>
+  <div class="dlg-body">
+    <div id="tool-list"></div>
+
+    <h3>Register an HTTP API as a new tool</h3>
+    <p class="hint">Describe the API once. The model can use it from your next message, no restart. Tools you register are saved and come back after a restart.
+      <a href="#" id="fill-example">Fill in an example</a></p>
+    <div class="grid">
+      <label>Name</label><input type="text" id="t-name" placeholder="get_weather">
+      <label>Description</label><input type="text" id="t-desc" placeholder="What it does and when to use it (the model reads this)">
+      <label>Method</label><select id="t-method"><option>GET</option><option>POST</option></select>
+      <label>URL</label><input type="text" id="t-url" placeholder="https://example.com/weather/{city}">
+    </div>
+    <p class="hint">Put <code>{name}</code> in the URL to fill it from a parameter. Other parameters go in the query string (GET) or a JSON body (POST).</p>
+    <h3>Parameters</h3>
+    <div id="t-params"></div>
+    <button id="add-param">+ Parameter</button>
+    <h3>Headers (optional)</h3>
+    <div id="t-headers"></div>
+    <button id="add-header">+ Header</button>
+    <p class="hint">Keep secrets out of the page: write <code>Bearer ${MY_API_KEY}</code> and put <code>MY_API_KEY=…</code> in <code>.env</code>.</p>
+    <h3>What will be registered (JSON schema)</h3>
+    <pre id="preview"></pre>
+    <p style="margin-top:12px"><button class="primary" id="register">Register tool</button> <span id="tool-msg"></span></p>
+  </div>
+</dialog>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let threadId = null;
+let busy = false;
+
+async function api(path, options) {
+  const r = await fetch(path, options);
+  if (!r.ok) {
+    let detail = r.statusText;
+    try { detail = (await r.json()).detail || detail; } catch (e) {}
+    throw new Error(detail);
+  }
+  return r.json();
+}
+
+// ---- drawing -------------------------------------------------------------------------------
+function add(cls, text) {
+  const el = document.createElement("div");
+  el.className = cls;
+  el.textContent = text;                       // textContent, never innerHTML: model output is not trusted as HTML
+  $("messages").appendChild(el);
+  scrollDown();
+  return el;
+}
+function scrollDown() { $("messages").scrollTop = $("messages").scrollHeight; }
+function pretty(args) { return JSON.stringify(args); }
+function addCall(name, args) { return add("step", `🔧 ${name}(${pretty(args)})`); }
+function addResult(name, text, error) {
+  const el = document.createElement("details");
+  el.className = "step" + (error ? " error" : "");
+  const summary = document.createElement("summary");
+  summary.textContent = (error ? "⚠ error from " : "↳ result of ") + name + ": " + text.slice(0, 90).replace(/\s+/g, " ") + (text.length > 90 ? "…" : "");
+  const body = document.createElement("div");
+  body.textContent = text;
+  el.append(summary, body);
+  $("messages").appendChild(el);
+  scrollDown();
+}
+
+// ---- activity log: what was embedded, what was sent to the model, where the time went -------
+function addLog(text, restored) {
+  const el = document.createElement("div");
+  const when = restored ? "     ·  " : new Date().toLocaleTimeString([], { hour12: false }) + "  ";
+  el.textContent = when + text;                                  // textContent again: never innerHTML
+  if (/chunks retrieved|NOT sent|not sent|stored in Qdrant/.test(text)) el.className = "proof";
+  if (/failed|error|⚠/.test(text)) el.className = "bad";
+  $("log").appendChild(el);
+  $("log").scrollTop = $("log").scrollHeight;
+  $("logcount").textContent = `(${$("log").children.length})`;
+}
+function clearLog() { $("log").innerHTML = ""; $("logcount").textContent = ""; }
+
+
+// ---- timeline: every event of a run, from the saved run log ---------------------------------------
+let replayToken = 0;
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+const secs = (ms) => (ms / 1000).toFixed(1) + " s";
+
+function describe(ev) {                                  // -> [css class, label, text] for one event
+  switch (ev.type) {
+    case "run_start": return ["", "▶ run", ev.message || ""];
+    case "memory_read": {
+      const c = ev.counts || {};
+      return ["mem", "🧠 memory read", `${c.facts || 0} facts, ${c.preferences || 0} preferences, ${c.lessons || 0} approved lessons, ${c.episodes || 0} episodes` +
+              (c.pending_lessons ? ` (${c.pending_lessons} lesson(s) waiting for approval, not used)` : "") + (ev.items?.length ? "\n      " + ev.items.join("\n      ") : "")];
+    }
+    case "memory_write": return ["mem", "🧠 memory " + ev.action, `${ev.kind} #${ev.id}: ${ev.text}`];
+    case "log": return ["", "·", ev.text];
+    case "tool_call": return ["", "🔧 tool call", `${ev.name}(${pretty(ev.args)})`];
+    case "tool_result": return [ev.error ? "error" : "", ev.error ? "⚠ tool error" : "↳ tool result", `${ev.name}: ${String(ev.content).slice(0, 160).replace(/\s+/g, " ")}`];
+    case "plan": return ["plan", "📋 plan", `${(ev.steps || []).filter(s => s.status === "done").length} of ${(ev.steps || []).length} steps done`];
+    case "citation_check": return [ev.ok ? "" : "error", ev.ok ? "✔ citation check" : ev.retry ? "⚠ citation check failed" : "⚠ citation check",
+                                   ev.ok ? "cited: " + ev.cited.join("; ") : (ev.invalid?.length ? "not in the search results: " + ev.invalid.join("; ") : "the answer cites no source") + (ev.retry ? " -> the model is asked to fix it" : "")];
+    case "file": return ["", "📎 file", ev.text || ev.name];
+    case "error": return ["error", "⚠ error", ev.message];
+    case "done": return ["", "✔ done", ""];
+    default: { const { seq, t, type, ...rest } = ev; return ["", "• " + type, JSON.stringify(rest)]; }   // an event type this page does not know yet
+  }
+}
+
+function showPlan(steps) {
+  $("plan").innerHTML = "";
+  for (const s of steps || []) {
+    const row = document.createElement("div");
+    row.className = s.status;
+    row.textContent = (s.status === "done" ? "☑ " : s.status === "doing" ? "◐ " : "☐ ") + s.text;
+    $("plan").appendChild(row);
+  }
+}
+
+function tlClear() { $("tl").innerHTML = ""; $("plan").innerHTML = ""; $("tlmatch").textContent = ""; $("tlmatch").className = ""; $("tlcount").textContent = ""; }
+
+function tlAdd(ev) {                                     // one row per event; the pieces of one answer share a row
+  const last = $("tl").lastElementChild;
+  if (ev.type === "token" && last && last.dataset.type === "token") {
+    last.dataset.seqEnd = ev.seq;
+    last.querySelector(".body").textContent += ev.text;
+  } else {
+    const row = document.createElement("div");
+    row.dataset.seq = row.dataset.seqEnd = ev.seq;
+    row.dataset.type = ev.type;
+    const tm = document.createElement("span"), label = document.createElement("b"), body = document.createElement("span");
+    tm.className = "tm"; tm.textContent = secs(ev.t || 0);
+    body.className = "body";
+    if (ev.type === "token") { row.className = "tl"; label.textContent = "💬 answer "; body.textContent = ev.text; }
+    else { const [cls, name, text] = describe(ev); row.className = "tl " + cls; label.textContent = name + " "; body.textContent = text; }   // textContent: never innerHTML
+    row.append(tm, label, body);
+    $("tl").appendChild(row);
+  }
+  if (ev.type === "plan") showPlan(ev.steps);
+  $("tl").scrollTop = $("tl").scrollHeight;
+  $("tlcount").textContent = `(${covered()})`;
+}
+
+function covered() {                                     // how many logged events have a row in the timeline
+  let n = 0;
+  for (const r of $("tl").children) n += Number(r.dataset.seqEnd) - Number(r.dataset.seq) + 1;
+  return n;
+}
+
+function tlMatch(total) {                                // compare the rows with the number of events in the saved run log
+  const shown = covered();
+  $("tlmatch").textContent = `${shown} of ${total} log events shown`;
+  $("tlmatch").className = shown === total ? "" : "bad";
+}
+
+async function showRun(id) {
+  replayToken++;                                         // stops a replay in progress
+  tlClear();
+  if (!id) return;
+  $("export").href = `/api/runs/${id}/events`;
+  const events = await api(`/api/runs/${id}/events`);
+  events.forEach(tlAdd);
+  tlMatch(events.length);
+}
+
+async function loadRuns(select) {                        // fill the run picker; show `select` (or the newest run)
+  const runs = threadId ? await api(`/api/threads/${threadId}/runs`) : [];
+  $("runpick").innerHTML = "";
+  for (const r of runs) {
+    const o = document.createElement("option");
+    o.value = r.id;
+    o.textContent = `${r.kind === "upload" ? "📎" : "💬"} ${r.title || "(no title)"} · ${r.events} events`;
+    $("runpick").appendChild(o);
+  }
+  if (!runs.length) { tlClear(); const o = document.createElement("option"); o.textContent = "no saved runs yet"; $("runpick").appendChild(o); $("export").removeAttribute("href"); return; }
+  $("runpick").value = select && runs.some(r => r.id === select) ? select : runs[runs.length - 1].id;
+  await showRun($("runpick").value);
+}
+
+async function replay() {
+  const id = $("runpick").value;
+  if (!id || !$("runpick").querySelector("option[value]")) return;
+  const events = await api(`/api/runs/${id}/events`);
+  const mine = ++replayToken;
+  tlClear();
+  let previous = 0;
+  for (const ev of events) {
+    if (mine !== replayToken) return;                    // another run was picked, or Replay was pressed again
+    if ($("speed").value === "real") await sleep(Math.min(Math.max(ev.t - previous, 0), 800));   // original gaps, none longer than 0.8 s
+    previous = ev.t;
+    tlAdd(ev);
+  }
+  if (mine === replayToken) tlMatch(events.length);
+}
+
+// ---- knowledge bases: create, load documents, try a search -------------------------------------------------
+async function showKb() {
+  const list = await api("/api/kb");
+  $("kb-list").innerHTML = "";
+  $("kb-pick").innerHTML = "";
+  if (!list.length) { const e = document.createElement("p"); e.className = "hint"; e.textContent = "No knowledge base yet. Create one below, then load documents into it."; $("kb-list").appendChild(e); }
+  for (const k of list) {
+    $("kb-pick").appendChild(el("option", { textContent: k.name }));
+    const top = el("div", { className: "top" }, `📚 ${k.name}`, el("span", { className: "badge", textContent: `${k.documents.length} documents · ${k.chunks} chunks` }));
+    top.append(el("button", { textContent: "+ Load a file", onclick: () => { $("kb-file").dataset.kb = k.name; $("kb-file").click(); } }));
+    top.append(el("button", { textContent: "Delete", className: "danger", onclick: async () => { if (confirm(`Delete the knowledge base '${k.name}' and all its documents?`)) { await api(`/api/kb/${encodeURIComponent(k.name)}`, { method: "DELETE" }); showKb(); } } }));
+    const box = el("div", { className: "kb" }, top);
+    for (const d of k.documents) {
+      box.append(el("div", { className: "doc" }, `📄 ${d.name}`, el("span", { className: "badge", textContent: `${d.sections} sections · ${d.chunks} chunks` }),
+        el("button", { textContent: "Remove", className: "danger", onclick: async () => { await api(`/api/kb/${encodeURIComponent(k.name)}/documents/${encodeURIComponent(d.name)}`, { method: "DELETE" }); showKb(); } })));
+    }
+    $("kb-list").appendChild(box);
+  }
+}
+async function kbMessage(text, bad) { $("kb-msg").textContent = text; $("kb-msg").className = bad ? "error" : ""; }
+async function createKb() {
+  try { await api("/api/kb", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: $("kb-name").value }) }); $("kb-name").value = ""; kbMessage(""); }
+  catch (e) { return kbMessage("⚠ " + e.message, true); }
+  showKb();
+}
+async function loadIntoKb(file, kbName) {
+  kbMessage(`Reading and embedding ${file.name} … (a big file takes a while; progress is in the terminal)`);
+  const form = new FormData(); form.append("file", file);
+  try { const r = await api(`/api/kb/${encodeURIComponent(kbName)}/documents`, { method: "POST", body: form }); kbMessage(`✔ ${r.document}: ${r.chunks} chunks in ${r.sections} sections`); }
+  catch (e) { kbMessage("⚠ " + e.message, true); }
+  showKb();
+}
+async function trySearch() {
+  $("kb-hits").innerHTML = "";
+  if (!$("kb-pick").value || !$("kb-query").value.trim()) return;
+  try {
+    const hits = await api(`/api/kb/${encodeURIComponent($("kb-pick").value)}/search`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: $("kb-query").value }) });
+    kbMessage(hits.length ? "" : "Nothing found.");
+    for (const h of hits) $("kb-hits").appendChild(el("div", { className: "hit", textContent: `${h.rank}. [${h.doc} > ${h.section}]${h.page ? " (page " + h.page + ")" : ""}  found by: ${h.found_by}\n${h.text.slice(0, 300)}` }));
+  } catch (e) { kbMessage("⚠ " + e.message, true); }
+}
+
+// ---- memory: view, add, edit, approve, delete -------------------------------------------------------------
+async function showMemory() {
+  const { items, counts } = await api("/api/memory");
+  $("mem-counts").textContent = `${counts.facts} facts · ${counts.preferences} preferences · ${counts.lessons} approved lessons · ${counts.pending_lessons} waiting for approval · ${counts.episodes} episodes`;
+  $("mem-list").innerHTML = "";
+  if (!items.length) { const e = document.createElement("p"); e.className = "hint"; e.textContent = "Nothing is remembered yet. Tell the agent \"remember that I prefer short answers\", or add one below."; $("mem-list").appendChild(e); }
+  for (const kind of ["fact", "preference", "lesson", "episode"]) {
+    const group = items.filter(m => m.kind === kind);
+    if (!group.length) continue;
+    const h = document.createElement("h3"); h.textContent = kind + "s"; $("mem-list").appendChild(h);
+    for (const m of group) {
+      const input = el("input", { type: "text", value: m.text });
+      const row = el("div", { className: "mem-item" + (m.status === "pending" ? " pending" : "") }, input);
+      if (m.status === "pending") row.append(el("button", { textContent: "✔ Approve", onclick: () => memoryChange(m.id, { status: "approved" }) }));
+      row.append(el("button", { textContent: "Save", onclick: () => memoryChange(m.id, { text: input.value }) }));
+      row.append(el("button", { textContent: "Delete", className: "danger", onclick: async () => { await api(`/api/memory/${m.id}`, { method: "DELETE" }); showMemory(); } }));
+      $("mem-list").appendChild(row);
+    }
+  }
+}
+async function memoryChange(id, body) {
+  try { await api(`/api/memory/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); $("mem-msg").textContent = ""; }
+  catch (e) { $("mem-msg").textContent = "⚠ " + e.message; return; }
+  showMemory();
+}
+async function addMemory() {
+  try {
+    await api("/api/memory", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: $("m-kind").value, text: $("m-text").value }) });
+    $("m-text").value = ""; $("mem-msg").textContent = "";
+  } catch (e) { $("mem-msg").textContent = "⚠ " + e.message; return; }
+  showMemory();
+}
+
+// ---- conversations -------------------------------------------------------------------------
+async function refreshThreads() {
+  const list = await api("/api/threads");
+  $("threads").innerHTML = "";
+  for (const t of list) {
+    const el = document.createElement("div");
+    el.className = "thread" + (t.id === threadId ? " active" : "");
+    el.textContent = t.title;
+    el.onclick = () => openThread(t.id);
+    $("threads").appendChild(el);
+  }
+}
+
+async function refreshFiles() {
+  if (!threadId) { $("files").textContent = ""; return; }
+  const files = await api(`/api/threads/${threadId}/files`);
+  $("files").textContent = files.length ? "Files in this conversation: " + files.map(f => f.chunks ? `${f.name} (${f.chunks} chunks, searched)` : `${f.name} (sent to the model as it is)`).join(", ") : "";
+}
+
+async function openThread(id) {
+  threadId = id;
+  $("messages").innerHTML = "";
+  clearLog();
+  for (const f of await api(`/api/threads/${id}/files`)) {
+    addLog(f.chunks ? `${f.name}: ${f.chunks} chunks stored in Qdrant. The file itself is NOT sent to the model; only matching chunks are.`
+                    : `${f.name}: small file, sent to the model as it is.`, true);
+  }
+  for (const m of await api(`/api/threads/${id}/messages`)) {
+    if (m.role === "tool" && m.log) addLog(m.log, true);
+    if (m.role === "user") add("msg user", m.text);
+    else if (m.role === "file") add("notice", m.text);
+    else if (m.role === "assistant") {
+      if (m.text) add("msg assistant", m.text);
+      for (const c of m.tool_calls || []) addCall(c.name, c.args);
+    } else if (m.role === "tool") addResult(m.name, m.text, m.error);
+  }
+  if (!$("messages").children.length) showEmpty();
+  await Promise.all([refreshThreads(), refreshFiles(), loadRuns()]);
+}
+
+function showEmpty() {
+  const el = document.createElement("div");
+  el.className = "empty";
+  el.textContent = "Ask a question, search the internet, or upload a PDF/text file and ask about it.";
+  $("messages").appendChild(el);
+}
+
+async function newThread() {
+  const t = await api("/api/threads", { method: "POST" });
+  await openThread(t.id);
+  $("input").focus();
+}
+
+// ---- sending a message (the answer streams in) --------------------------------------------
+async function send(text) {
+  if (!threadId) { const t = await api("/api/threads", { method: "POST" }); threadId = t.id; }
+  document.querySelector(".empty")?.remove();
+  add("msg user", text);
+  let bubble = null;                           // the assistant bubble currently being written
+  setBusy(true);
+  addLog("Message sent. Waiting for the model …");
+  try {
+    const res = await fetch(`/api/threads/${threadId}/chat`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text }) });
+    if (!res.ok) throw new Error(res.statusText);
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let buffer = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf("\n\n")) >= 0) {             // one event = one "data: {...}" line
+        const line = buffer.slice(0, end).trim();
+        buffer = buffer.slice(end + 2);
+        if (!line.startsWith("data:")) continue;
+        const ev = JSON.parse(line.slice(5));
+        if (ev.type === "run_start") { replayToken++; tlClear(); $("runpick").value = ""; }          // the timeline follows the live run
+        tlAdd(ev);
+        if (ev.type === "token") { bubble = bubble || add("msg assistant", ""); bubble.textContent += ev.text; scrollDown(); }
+        else if (ev.type === "tool_call") { bubble = null; addCall(ev.name, ev.args); }
+        else if (ev.type === "tool_result") { bubble = null; addResult(ev.name, ev.content, ev.error); }
+        else if (ev.type === "log") addLog(ev.text);
+        else if (ev.type === "citation_check") {
+          bubble = null;
+          if (ev.retry) add("notice error", "⚠ Citation check failed (" + (ev.invalid.length ? "not in the search results: " + ev.invalid.join("; ") : "no source cited") + "). The model is rewriting its answer.");
+          else add(ev.ok ? "cite-ok" : "cite-bad", ev.ok ? "✔ Sources checked: " + ev.cited.join("; ") : "⚠ Could not verify the sources of this answer" + (ev.invalid.length ? " (not in the search results: " + ev.invalid.join("; ") + ")" : " (no source cited)"));
+        }
+        else if (ev.type === "error") { bubble = null; add("notice error", "⚠ " + ev.message); addLog("⚠ " + ev.message); }
+      }
+    }
+  } catch (e) {
+    add("notice error", "⚠ " + e.message);
+  } finally {
+    setBusy(false);
+    refreshThreads();
+    loadRuns().catch(() => {});                // show the saved run: the counter then compares the rows with the stored log
+  }
+}
+
+function setBusy(value) {
+  busy = value;
+  $("send").disabled = value;
+  document.body.dataset.busy = value ? "1" : "0";
+}
+
+// ---- uploading a file ------------------------------------------------------------------------
+async function upload(file) {
+  if (!threadId) { const t = await api("/api/threads", { method: "POST" }); threadId = t.id; await refreshThreads(); }
+  document.querySelector(".empty")?.remove();
+  const note = add("notice", `Reading ${file.name} … (a large file can take a few minutes to embed; progress is in the terminal)`);
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    const r = await api(`/api/threads/${threadId}/upload`, { method: "POST", body: form });
+    note.textContent = r.mode === "direct"
+      ? `📎 ${r.file} added. It is small, so the model reads all of it. You can ask questions about it now.`
+      : `📎 ${r.file} added (${r.chunks} chunks). You can ask questions about it now.`;
+    addLog(r.log);
+    refreshFiles();
+    loadRuns(r.run_id);
+  } catch (e) {
+    note.textContent = "⚠ " + e.message;
+    note.className = "notice error";
+  }
+}
+
+// ---- tools: list, register, test, remove ----------------------------------------------------------
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+function paramRow(p = {}) {
+  const row = el("div", { className: "row" },
+    el("input", { type: "text", className: "p-name", placeholder: "city", value: p.name || "" }),
+    Object.assign(el("select", { className: "p-type" }, ...["string", "number", "integer", "boolean"].map(x => el("option", { textContent: x }))), { value: p.type || "string" }),
+    el("input", { type: "text", className: "p-desc", placeholder: "what it is (the model reads this)", value: p.description || "" }),
+    el("label", {}, Object.assign(el("input", { type: "checkbox", className: "p-req" }), { checked: !!p.required }), " required"),
+    el("button", { textContent: "✕", title: "Remove" }));
+  row.querySelector("button").onclick = () => { row.remove(); renderPreview(); };
+  row.oninput = renderPreview;
+  $("t-params").appendChild(row);
+}
+function headerRow(h = {}) {
+  const row = el("div", { className: "row" },
+    el("input", { type: "text", className: "h-name", placeholder: "Authorization", value: h.name || "" }),
+    el("input", { type: "text", className: "h-value", placeholder: "Bearer ${MY_API_KEY}", value: h.value || "" }),
+    el("button", { textContent: "✕", title: "Remove" }));
+  row.querySelector("button").onclick = () => { row.remove(); renderPreview(); };
+  row.oninput = renderPreview;
+  $("t-headers").appendChild(row);
+}
+function toolSpec() {                               // the form -> the JSON that POST /api/tools receives
+  const properties = {}, required = [];
+  for (const row of $("t-params").children) {
+    const name = row.querySelector(".p-name").value.trim();
+    if (!name) continue;
+    properties[name] = { type: row.querySelector(".p-type").value, description: row.querySelector(".p-desc").value.trim() };
+    if (row.querySelector(".p-req").checked) required.push(name);
+  }
+  const headers = {};
+  for (const row of $("t-headers").children) {
+    const name = row.querySelector(".h-name").value.trim();
+    if (name) headers[name] = row.querySelector(".h-value").value;
+  }
+  return { name: $("t-name").value.trim(), description: $("t-desc").value.trim(), method: $("t-method").value, url: $("t-url").value.trim(),
+           parameters: { type: "object", properties, required }, headers };
+}
+function renderPreview() { $("preview").textContent = JSON.stringify(toolSpec(), null, 2); }
+
+function toolCard(tool) {
+  const props = Object.entries(tool.parameters?.properties || {});
+  const card = el("div", { className: "tool" });
+  const top = el("div", { className: "top" }, el("span", { className: "name", textContent: tool.name }),
+    el("span", { className: "badge" + (tool.source === "http" ? " http" : ""), textContent: tool.source === "http" ? `${tool.method} API` : "from tools/ folder" }));
+  card.append(top, el("div", { className: "desc", textContent: tool.description.split("\n")[0] }));
+  if (tool.source === "http") {
+    card.append(el("div", { className: "desc", textContent: tool.url }));
+    const box = el("div", { className: "testbox" }, el("div", { className: "hint", textContent: "Call it once yourself with these arguments:" }));
+    const inputs = {};
+    const line = el("div", { className: "row" });
+    for (const [name] of props) { inputs[name] = el("input", { type: "text", placeholder: name }); line.append(inputs[name]); }
+    const out = el("pre", { hidden: true });
+    const run = el("button", { textContent: "Run", className: "primary" });
+    run.onclick = async () => {
+      const args = {};
+      for (const [name, input] of Object.entries(inputs)) if (input.value !== "") args[name] = input.value;
+      out.hidden = false; out.className = ""; out.textContent = "calling …";
+      try {
+        const r = await api(`/api/tools/${tool.name}/test`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ args }) });
+        out.className = r.ok ? "" : "err"; out.textContent = r.ok ? r.result : r.error;
+      } catch (e) { out.className = "err"; out.textContent = e.message; }
+    };
+    line.append(run);
+    box.append(line, out);
+    const test = el("button", { textContent: "Test" });
+    test.onclick = () => { box.hidden = !box.hidden; };
+    box.hidden = true;
+    const del = el("button", { textContent: "Remove", className: "danger" });
+    del.onclick = async () => {
+      if (!confirm(`Remove the tool ${tool.name}?`)) return;
+      await api(`/api/tools/${tool.name}`, { method: "DELETE" });
+      addLog(`Tool ${tool.name} removed`);
+      await refreshTools();
+    };
+    top.append(test, del);
+    card.append(box);
+  } else if (props.length) {
+    card.append(el("div", { className: "desc", textContent: "arguments: " + props.map(([n]) => n).join(", ") }));
+  }
+  return card;
+}
+async function refreshTools() {
+  const tools = await api("/api/tools");
+  $("tool-list").replaceChildren(...tools.map(toolCard));
+  const cfg = await api("/api/config");
+  $("info").textContent = `${cfg.provider} · ${cfg.model}  |  tools: ${cfg.tools.map(t => t.name).join(", ")}  |  skills: ${cfg.skills.join(", ") || "none"}`;
+}
+async function registerTool() {
+  const msg = $("tool-msg");
+  msg.className = ""; msg.textContent = "";
+  try {
+    const spec = toolSpec();
+    const r = await api("/api/tools", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(spec) });
+    msg.className = "ok"; msg.textContent = `Registered ${r.name}. The model can use it from your next message.`;
+    addLog(`Tool ${r.name} registered (${r.method} ${r.url}). It is offered to the model from the next message.`);
+    await refreshTools();
+  } catch (e) { msg.className = "error"; msg.textContent = "⚠ " + e.message; }
+}
+function fillExample(e) {
+  e.preventDefault();
+  $("t-name").value = "github_repo";
+  $("t-desc").value = "Public facts about a GitHub repository: description, stars, language. Use it when asked about a repo.";
+  $("t-method").value = "GET";
+  $("t-url").value = "https://api.github.com/repos/{owner}/{repo}";
+  $("t-params").replaceChildren(); $("t-headers").replaceChildren();
+  paramRow({ name: "owner", type: "string", description: "account that owns the repository, e.g. langchain-ai", required: true });
+  paramRow({ name: "repo", type: "string", description: "repository name, e.g. langgraph", required: true });
+  headerRow({ name: "Accept", value: "application/vnd.github+json" });
+  renderPreview();
+}
+$("open-tools").onclick = async () => { $("tools-dialog").showModal(); await refreshTools(); renderPreview(); };
+$("close-tools").onclick = () => $("tools-dialog").close();
+$("add-param").onclick = () => { paramRow(); renderPreview(); };
+$("add-header").onclick = () => { headerRow(); renderPreview(); };
+$("fill-example").onclick = fillExample;
+$("register").onclick = registerTool;
+for (const id of ["t-name", "t-desc", "t-method", "t-url"]) $(id).oninput = renderPreview;
+paramRow();
+
+// ---- wiring -----------------------------------------------------------------------------------
+$("form").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("input").value.trim();
+  if (!text || busy) return;
+  $("input").value = "";
+  send(text);
+};
+$("input").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("form").requestSubmit(); } };
+$("file").onchange = (e) => { if (e.target.files[0]) upload(e.target.files[0]); e.target.value = ""; };
+$("new").onclick = newThread;
+$("runpick").onchange = () => showRun($("runpick").value);
+$("replay").onclick = replay;
+$("open-kb").onclick = () => { showKb(); $("kb-dialog").showModal(); };
+$("close-kb").onclick = () => $("kb-dialog").close();
+$("kb-create").onclick = createKb;
+$("kb-search").onclick = trySearch;
+$("kb-query").onkeydown = (e) => { if (e.key === "Enter") trySearch(); };
+$("kb-file").onchange = (e) => { if (e.target.files[0]) loadIntoKb(e.target.files[0], e.target.dataset.kb); e.target.value = ""; };
+$("open-memory").onclick = () => { showMemory(); $("memory-dialog").showModal(); };
+$("close-memory").onclick = () => $("memory-dialog").close();
+$("m-add").onclick = addMemory;
+
+(async function start() {
+  const cfg = await api("/api/config");
+  $("info").textContent = `${cfg.provider} · ${cfg.model}  |  tools: ${cfg.tools.map(t => t.name).join(", ")}  |  skills: ${cfg.skills.join(", ") || "none"}`;
+  const threads = await api("/api/threads");
+  if (threads.length) await openThread(threads[0].id); else { showEmpty(); await refreshThreads(); }
+  document.body.dataset.ready = "1";
+})();
+</script>
+</body>
+</html>
