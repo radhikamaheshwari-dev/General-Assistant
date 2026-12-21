@@ -27,6 +27,19 @@
   .step summary { cursor: pointer; }
   .notice { max-width: 760px; margin: 0 auto 14px; color: #5b6272; font-size: 13px; text-align: center; }
   .notice.error { color: #c92a2a; }
+  .approval { max-width: 680px; margin: 10px auto; padding: 12px; border: 2px solid #e0a800; border-radius: 10px; background: #fffbea; }
+  .approval.decided { opacity: .6; border-color: #c9ccd4; background: #f4f5f8; }
+  .approval .ahead { font-weight: 600; margin-bottom: 8px; }
+  .approval .acall { margin: 8px 0; padding-top: 6px; border-top: 1px solid #ecdca0; }
+  .approval .aname { font-family: monospace; font-weight: 600; }
+  .approval label { display: block; font-size: 12px; color: #555; margin: 6px 0 2px; }
+  .approval label.inline { display: inline-block; margin-right: 14px; font-size: 13px; color: #222; }
+  .approval textarea, .approval input[type=text] { width: 100%; box-sizing: border-box; font-family: monospace; font-size: 12px; padding: 6px; }
+  .approval textarea { min-height: 240px; resize: vertical; }
+  .approval button { margin-top: 8px; padding: 7px 14px; cursor: pointer; }
+  .seen { max-width: 640px; margin: 8px auto 0; text-align: left; font-size: 12px; }
+  .seen pre { white-space: pre-wrap; background: #f4f5f8; border-radius: 6px; padding: 8px; margin: 6px 0 0; }
+  .thumb { display: block; max-width: 260px; max-height: 200px; margin: 8px auto 0; border-radius: 8px; border: 1px solid #d8dce5; }
   form { display: flex; gap: 8px; padding: 14px 20px; background: #fff; border-top: 1px solid #e3e5ea; }
   textarea { flex: 1; resize: none; height: 46px; padding: 10px 12px; border: 1px solid #c9ccd4; border-radius: 10px; font: inherit; }
   button.send { padding: 0 20px; border: 0; border-radius: 10px; background: #3b5bdb; color: #fff; font: inherit; cursor: pointer; }
@@ -127,10 +140,10 @@
   </details>
   </div>
   <form id="form">
-    <label class="attach" title="Upload a PDF or text file into this conversation">📎
-      <input id="file" type="file" accept=".pdf,.txt,.md" hidden>
+    <label class="attach" title="Upload a PDF, text file or image into this conversation">📎
+      <input id="file" type="file" accept=".pdf,.txt,.md,.png,.jpg,.jpeg,.webp,.csv,.xlsx" hidden>
     </label>
-    <textarea id="input" placeholder="Ask anything. Upload a PDF or text file with 📎 to ask about it. (Enter = send, Shift+Enter = new line)"></textarea>
+    <textarea id="input" placeholder="Ask anything. Upload a PDF, text file or image with 📎 to ask about it. (Enter = send, Shift+Enter = new line)"></textarea>
     <button class="send" id="send">Send</button>
   </form>
 </main>
@@ -215,6 +228,21 @@ function add(cls, text) {
   scrollDown();
   return el;
 }
+function addImage(text, url, description) {     // a notice with the picture under it, and what the model was told about it
+  const note = add("notice", text);
+  note.appendChild(el("img", { className: "thumb", src: url, alt: text }));
+  if (description) note.appendChild(el("details", { className: "seen" }, el("summary", { textContent: "What the model was told about this image" }),
+                                       el("pre", { textContent: description })));
+  scrollDown();
+  return note;
+}
+function addData(text, profile, label = "What the model was told about this table (a preview only)") {               // a notice with a fold-out of the preview the model was given
+  const note = add("notice", text);
+  if (profile) note.appendChild(el("details", { className: "seen" }, el("summary", { textContent: label }),
+                                   el("pre", { textContent: profile })));
+  scrollDown();
+  return note;
+}
 function scrollDown() { $("messages").scrollTop = $("messages").scrollHeight; }
 function pretty(args) { return JSON.stringify(args); }
 function addCall(name, args) { return add("step", `🔧 ${name}(${pretty(args)})`); }
@@ -228,6 +256,60 @@ function addResult(name, text, error) {
   el.append(summary, body);
   $("messages").appendChild(el);
   scrollDown();
+}
+
+function addFile(f) {                            // a file the agent created (after approval): a download link
+  const note = add("notice", `📄 ${f.name} was written${f.size ? " (" + f.size.toLocaleString() + " bytes)" : ""}. `);
+  note.appendChild(el("a", { href: f.url, textContent: "⬇ Download", download: f.name }));
+  return note;
+}
+
+function addApprovalCard(calls) {                 // R20: an action is waiting for a person. Approve, edit or reject it.
+  const card = el("div", { className: "approval" });
+  const parts = [];
+  card.appendChild(el("div", { className: "ahead", textContent: "✋ Waiting for your approval. Nothing has been done yet." }));
+  for (const c of calls) {
+    const box = el("div", { className: "acall" });
+    box.appendChild(el("div", { className: "aname", textContent: c.name }));
+    const isFile = c.name === "write_file" && typeof c.args.content === "string";
+    let nameInput = null, body;
+    if (isFile) {
+      nameInput = el("input", { type: "text", value: c.args.file_name || "" });
+      box.append(el("label", { textContent: "File name" }), nameInput, el("label", { textContent: "Content (you can edit it)" }));
+      body = el("textarea", { rows: 14, value: c.args.content });
+    } else {
+      box.appendChild(el("label", { textContent: "Arguments (JSON, you can edit them)" }));
+      body = el("textarea", { rows: 5, value: JSON.stringify(c.args, null, 2) });
+    }
+    const choice = (value, label) => { const r = el("input", { type: "radio", name: "dec-" + c.id, value }); r.checked = value === "approve"; return el("label", { className: "inline" }, r, " " + label); };
+    const reason = el("input", { type: "text", placeholder: "Reason (optional, the model is told)" });
+    box.append(body, el("div", {}, choice("approve", "Approve"), choice("reject", "Reject")), reason);
+    parts.push({ c, nameInput, body, reason, isFile, box });
+    card.appendChild(box);
+  }
+  const submit = el("button", { textContent: "Send decision" });
+  submit.onclick = async () => {
+    let decisions;
+    try { decisions = collect(); } catch (e) { add("notice error", "⚠ " + e.message); return; }
+    card.querySelectorAll("input, textarea, button").forEach(x => x.disabled = true);
+    card.classList.add("decided");
+    addLog("Decision sent: " + decisions.map(d => d.decision).join(", "));
+    await runStream(`/api/threads/${threadId}/approve`, { decisions });
+  };
+  const collect = () => {
+    return parts.map(p => {
+      const decision = p.box.querySelector("input[type=radio]:checked").value;
+      let args;
+      try { args = p.isFile ? { ...p.c.args, file_name: p.nameInput.value, content: p.body.value } : JSON.parse(p.body.value); }
+      catch (e) { throw new Error("The edited arguments are not valid JSON"); }
+      const changed = JSON.stringify(args) !== JSON.stringify(p.c.args);
+      return { id: p.c.id, decision, reason: p.reason.value, ...(decision === "approve" && changed ? { args } : {}) };
+    });
+  };
+  card.appendChild(submit);
+  $("messages").appendChild(card);
+  scrollDown();
+  return card;
 }
 
 // ---- activity log: what was embedded, what was sent to the model, where the time went -------
@@ -265,8 +347,11 @@ function describe(ev) {                                  // -> [css class, label
     case "citation_check": return [ev.ok ? "" : "error", ev.ok ? "✔ citation check" : ev.retry ? "⚠ citation check failed" : "⚠ citation check",
                                    ev.ok ? "cited: " + ev.cited.join("; ") : (ev.invalid?.length ? "not in the search results: " + ev.invalid.join("; ") : "the answer cites no source") + (ev.retry ? " -> the model is asked to fix it" : "")];
     case "file": return ["", "📎 file", ev.text || ev.name];
+    case "approval_request": return ["error", "✋ waiting for approval", (ev.calls || []).map(c => c.name).join(", ") + ": paused, nothing has been done yet"];
+    case "approval": return ["plan", ev.decision === "approve" ? "✅ approved" : "✋ rejected", `${ev.name}${ev.edited ? " (edited by the user)" : ""}${ev.reason ? ": " + ev.reason : ""}`];
+    case "file_saved": return ["", "📄 file written", `${ev.name} (${ev.size} bytes)`];
     case "error": return ["error", "⚠ error", ev.message];
-    case "done": return ["", "✔ done", ""];
+    case "done": return ["", ev.paused ? "⏸ paused" : "✔ done", ev.paused ? "waiting for a person" : ""];
     default: { const { seq, t, type, ...rest } = ev; return ["", "• " + type, JSON.stringify(rest)]; }   // an event type this page does not know yet
   }
 }
@@ -448,7 +533,7 @@ async function refreshThreads() {
 async function refreshFiles() {
   if (!threadId) { $("files").textContent = ""; return; }
   const files = await api(`/api/threads/${threadId}/files`);
-  $("files").textContent = files.length ? "Files in this conversation: " + files.map(f => f.chunks ? `${f.name} (${f.chunks} chunks, searched)` : `${f.name} (sent to the model as it is)`).join(", ") : "";
+  $("files").textContent = files.length ? "Files in this conversation: " + files.map(f => f.chunks ? `${f.name} (${f.chunks} chunks, searched)` : isImage(f.name) ? `${f.name} (image, described for the model)` : isData(f.name) ? `${f.name} (table, analysed with code)` : `${f.name} (sent to the model as it is)`).join(", ") : "";
 }
 
 async function openThread(id) {
@@ -457,16 +542,22 @@ async function openThread(id) {
   clearLog();
   for (const f of await api(`/api/threads/${id}/files`)) {
     addLog(f.chunks ? `${f.name}: ${f.chunks} chunks stored in Qdrant. The file itself is NOT sent to the model; only matching chunks are.`
+                    : isImage(f.name) ? `${f.name}: an image, described once by the vision model; the model looks at it again only when needed.`
+                    : isData(f.name) ? `${f.name}: a table. Not embedded: the model calculates on it with code in the sandbox.`
                     : `${f.name}: small file, sent to the model as it is.`, true);
   }
   for (const m of await api(`/api/threads/${id}/messages`)) {
     if (m.role === "tool" && m.log) addLog(m.log, true);
     if (m.role === "user") add("msg user", m.text);
+    else if (m.role === "image") addImage(m.text, m.url, m.description);
+    else if (m.role === "data") addData(m.text, m.profile);
+    else if (m.role === "summary") addData(m.text, m.summary, "The summary (it replaces the older messages in what the model is sent)");
     else if (m.role === "file") add("notice", m.text);
     else if (m.role === "assistant") {
       if (m.text) add("msg assistant", m.text);
-      for (const c of m.tool_calls || []) addCall(c.name, c.args);
-    } else if (m.role === "tool") addResult(m.name, m.text, m.error);
+      for (const c of m.tool_calls || []) { const row = addCall(c.name, c.args); if (c.approval) row.textContent += c.approval === "approved" ? "   ✅ approved by you" : "   ✋ rejected by you"; }
+    } else if (m.role === "tool") { addResult(m.name, m.text, m.error); if (m.file) addFile(m.file); }
+    else if (m.role === "approval") addApprovalCard(m.calls);
   }
   if (!$("messages").children.length) showEmpty();
   await Promise.all([refreshThreads(), refreshFiles(), loadRuns()]);
@@ -490,13 +581,20 @@ async function send(text) {
   if (!threadId) { const t = await api("/api/threads", { method: "POST" }); threadId = t.id; }
   document.querySelector(".empty")?.remove();
   add("msg user", text);
+  addLog("Message sent. Waiting for the model …");
+  await runStream(`/api/threads/${threadId}/chat`, { message: text });
+}
+
+async function runStream(url, payload) {         // a message, or the decision on an action that was waiting for approval: both stream events back
   let bubble = null;                           // the assistant bubble currently being written
   setBusy(true);
-  addLog("Message sent. Waiting for the model …");
   try {
-    const res = await fetch(`/api/threads/${threadId}/chat`, {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ message: text }) });
-    if (!res.ok) throw new Error(res.statusText);
+    const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    if (!res.ok) {
+      let why = res.statusText;
+      try { why = (await res.json()).detail || why; } catch (e) {}
+      throw new Error(why);
+    }
     const reader = res.body.getReader(), decoder = new TextDecoder();
     let buffer = "";
     while (true) {
@@ -520,6 +618,9 @@ async function send(text) {
           if (ev.retry) add("notice error", "⚠ Citation check failed (" + (ev.invalid.length ? "not in the search results: " + ev.invalid.join("; ") : "no source cited") + "). The model is rewriting its answer.");
           else add(ev.ok ? "cite-ok" : "cite-bad", ev.ok ? "✔ Sources checked: " + ev.cited.join("; ") : "⚠ Could not verify the sources of this answer" + (ev.invalid.length ? " (not in the search results: " + ev.invalid.join("; ") + ")" : " (no source cited)"));
         }
+        else if (ev.type === "approval_request") { bubble = null; addApprovalCard(ev.calls); }
+        else if (ev.type === "approval") { bubble = null; add("notice", (ev.decision === "approve" ? "✅ You approved " : "✋ You rejected ") + ev.name + (ev.edited ? " (with your edits)" : "") + (ev.reason ? ": " + ev.reason : "")); }
+        else if (ev.type === "file_saved") { bubble = null; addFile(ev); }
         else if (ev.type === "error") { bubble = null; add("notice error", "⚠ " + ev.message); addLog("⚠ " + ev.message); }
       }
     }
@@ -538,16 +639,27 @@ function setBusy(value) {
   document.body.dataset.busy = value ? "1" : "0";
 }
 
+const isImage = (name) => /\.(png|jpe?g|webp)$/i.test(name);
+const isData = (name) => /\.(csv|xlsx)$/i.test(name);
+
 // ---- uploading a file ------------------------------------------------------------------------
 async function upload(file) {
   if (!threadId) { const t = await api("/api/threads", { method: "POST" }); threadId = t.id; await refreshThreads(); }
   document.querySelector(".empty")?.remove();
-  const note = add("notice", `Reading ${file.name} … (a large file can take a few minutes to embed; progress is in the terminal)`);
+  const note = add("notice", isData(file.name) ? `Reading the table ${file.name} …`
+                                  : isImage(file.name) ? `Asking the vision model to describe ${file.name} … (a few seconds)`
+                                                : `Reading ${file.name} … (a large file can take a few minutes to embed; progress is in the terminal)`);
   const form = new FormData();
   form.append("file", file);
   try {
     const r = await api(`/api/threads/${threadId}/upload`, { method: "POST", body: form });
-    note.textContent = r.mode === "direct"
+    if (r.mode === "data") {
+      note.remove();
+      addData(`📊 ${r.file} added (${r.rows.toLocaleString()} rows). It is not embedded: ask a question and the model calculates with code.`, r.profile);
+    } else if (r.mode === "image") {
+      note.remove();
+      addImage(`🖼 ${r.file} added. The vision model described it once; ask about it now.`, r.url, r.description);
+    } else note.textContent = r.mode === "direct"
       ? `📎 ${r.file} added. It is small, so the model reads all of it. You can ask questions about it now.`
       : `📎 ${r.file} added (${r.chunks} chunks). You can ask questions about it now.`;
     addLog(r.log);

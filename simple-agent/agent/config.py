@@ -26,6 +26,10 @@ class Embeddings(BaseModel):
 class Documents(BaseModel):
     direct_max_chars: int = 20000     # files up to this many characters of TEXT go straight to the model, not into Qdrant
     max_upload_mb: int = 100          # largest file accepted
+    max_image_mb: int = 5             # largest image accepted (the vision model reads it once, at upload)
+    max_data_mb: int = 10             # largest CSV / XLSX accepted
+    data_timeout_s: int = 20          # seconds the analysis code may run in the sandbox
+    data_memory_mb: int = 2048        # memory the analysis code may use
 
 
 class Qdrant(BaseModel):
@@ -41,7 +45,10 @@ class KnowledgeConfig(BaseModel):
 class AgentSettings(BaseModel):
     max_steps: int = 12
     max_tokens: int = 100000          # most tokens one answer may use, all its model calls added up (0 = no limit)
-    tools: list[str] = ["web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson"]
+    summarize_history: bool = True    # replace the older turns with a short summary written by the chat model (False = just leave them out)
+    approve: list[str] = []           # tools that need a person's approval before they run (write_file always does; add others here)
+    history_tokens: int = 4500        # most tokens of conversation sent to the model per call; older turns are left out (0 = send everything)
+    tools: list[str] = ["web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson", "look_at_image", "analyze_data", "write_file"]
     skills: list[str] = []
     system_prompt: str = "You are a helpful assistant."
 

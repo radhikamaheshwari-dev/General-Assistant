@@ -1,9 +1,9 @@
 # Everything you normally want to change lives in this one file.
 
 llm:
-  provider: groq            # gemini | groq      (override without editing: LLM_PROVIDER=groq)
+  provider: groq                  # gemini | groq      (override without editing: LLM_PROVIDER=groq)
   groq_model: openai/gpt-oss-120b # model names change often; check the Groq console if one is rejected
-  gemini_model: gemini-3.8-flash  # check Google AI Studio if one is rejected
+  gemini_model: gemini-3.5-flash-lite  # used for images only
   gemini_thinking: low            # minimal | low | medium | high. Lower = the answer starts sooner (see README). "" = model default
   temperature: 0.2                # (Gemini 3 models ignore this)
   max_retries: 6                  # rate-limit (429) errors are retried with a wait instead of failing
@@ -20,12 +20,24 @@ documents:
   direct_max_chars: 20000         # a file whose TEXT is up to this long (about 5,000 tokens) goes straight to the model; more goes to Qdrant
                                   # (it is the length of the text that counts, not the size in MB: a 20 MB PDF of pictures has little text)
   max_upload_mb: 100              # largest file accepted. A big file takes a while to embed: watch the Activity log / terminal
+  max_data_mb: 10                 # largest CSV / XLSX accepted. It is never embedded: the model's Python code runs on it in a sandbox
+  data_timeout_s: 20              # most seconds that code may run
+  data_memory_mb: 2048            # most memory that code may use
+  max_image_mb: 5                 # largest image accepted. At upload Gemini looks at it once (as an image block) and writes a description,
+                                  # even when provider is groq: that needs GEMINI_API_KEY in .env. The chat model then answers from the description.
 
 database: data/agent.db           # SQLite file: conversation threads and their saved state
 
 agent:
   max_steps: 12                   # most tool rounds in one answer (stops runaway loops)
   max_tokens: 100000              # most tokens one answer may use, all its model calls added up; then it stops with a message (0 = no limit)
+  approve: []                     # extra tools that need a person's approval before they run. write_file always does (it is a write action):
+                                  # the run pauses, the page shows a card, and you approve, edit or reject. Example: approve: [my_post_tool]
+  history_tokens: 4500            # most tokens of the conversation sent to the model per call (about 4 characters = 1 token). Older turns that do not fit are
+                                  # left out of what is SENT (they stay saved and visible). Groq's free tier allows 8,000 tokens per request, and the
+                                  # prompt and tool definitions already use about 2,000 of them. Raise it for Gemini or a paid plan; 0 = send everything.
+  summarize_history: true         # when a conversation outgrows history_tokens, the chat model writes a short SUMMARY of the older turns and that is
+                                  # sent instead of them (one extra model call, only when needed). false = older turns are just left out
   tools:                          # which files from tools/ are switched on, by tool name
     - web_search
     - search_documents
@@ -35,7 +47,9 @@ agent:
     - update_plan
     - remember
     - propose_lesson
-    - word_count
+    - look_at_image
+    - analyze_data
+    - write_file
   skills:                         # which folders from skills/ are switched on
     - cite-sources
   system_prompt: |
@@ -45,6 +59,22 @@ agent:
     - A small uploaded file is already in the conversation (a message that starts "The user uploaded the file"):
       answer from it directly, without a tool. A message about a "large file" the user uploaded means: for questions about that file call
       search_documents (not search_knowledge, even if the question sounds like company information).
+    - An uploaded image appears in the conversation as a detailed written description (a message that starts "The user uploaded the image").
+      Answer from that description. If it does not contain what the question needs (a small detail, a number), call look_at_image with the
+      image's file name and the exact question. Never say that you cannot see images.
+    - An uploaded table (a message that starts "The user uploaded the data file") shows only a preview: its columns and first rows.
+      For ANY number from it (total, average, count, group, ranking, filter) call analyze_data with the file name and Python code that
+      prints the result. Never add up or estimate numbers yourself, and never answer from the preview alone. If the tool returns an
+      error, fix the code and call it again.
+    - write_file whenever the user asks you to generate, write, create, draft, prepare or save a report, document, article, notes,
+      CSV, HTML or SVG: that is a FILE, even if they do not say "file" or name a tool. Do the research first (web_search, search_documents,
+      analyze_data ...), then call write_file ONCE with the file name and the COMPLETE finished document (headings, full paragraphs, the
+      numbers you found, and a Sources section with the links you actually saw). Do not give the report in the chat instead. For a quick
+      question or a short summary in the chat, do not use it. Saved preferences about how you answer in chat (for example "short bullet
+      points") apply to chat replies only, never to the content of a document: a report is written in full. The user must approve before it
+      is written and may edit or reject it. If they reject it WITH a reason, write a revised version that fixes that reason and call
+      write_file again. If they reject it with no reason, do not retry: ask what to change. Do not paste the content again in your answer:
+      say in one sentence what you wrote.
     - calculator for arithmetic. current_time for the date or time.
     - update_plan only for a task that needs 3 or more steps: write the checklist first, then tick steps off as you go.
     - remember when the user states a lasting fact about themselves or a preference for how you answer (or says "remember ...").

@@ -5,7 +5,7 @@ import warnings
 import pytest
 from qdrant_client import QdrantClient
 
-from agent import documents, knowledge, memory
+from agent import datafiles, documents, images, knowledge, memory, outputs
 from agent.config import load_settings
 from agent.documents import DocumentStore
 from agent.graph import build_agent
@@ -41,6 +41,9 @@ def _forget_store():
     documents.set_store(None)
     memory.set_store(None)
     knowledge.set_store(None)
+    images.set_store(None)
+    datafiles.set_store(None)
+    outputs.set_store(None)
 
 
 @pytest.fixture

@@ -17,11 +17,16 @@ def make_chat_model(s: Settings):
         return ChatGroq(model=s.llm.groq_model, temperature=s.llm.temperature,
                         max_retries=s.llm.max_retries, api_key=_key("GROQ_API_KEY"))
     if s.llm.provider == "gemini":
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        extra = {"thinking_level": s.llm.gemini_thinking} if s.llm.gemini_thinking else {}
-        return ChatGoogleGenerativeAI(model=s.llm.gemini_model, max_retries=s.llm.max_retries,
-                                      google_api_key=_key("GEMINI_API_KEY"), **extra)
+        return make_vision_model(s)
     raise ValueError(f"llm.provider must be 'groq' or 'gemini', not {s.llm.provider!r}")
+
+
+def make_vision_model(s: Settings):
+    """Gemini. It reads images; the Groq chat model here reads text only. When the chat provider is Gemini this is the chat model too."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+    extra = {"thinking_level": s.llm.gemini_thinking} if s.llm.gemini_thinking else {}
+    return ChatGoogleGenerativeAI(model=s.llm.gemini_model, max_retries=s.llm.max_retries,
+                                  google_api_key=_key("GEMINI_API_KEY"), **extra)
 
 
 def make_embeddings(s: Settings):

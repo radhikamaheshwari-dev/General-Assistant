@@ -12,7 +12,20 @@ from .config import Settings, load_settings
 from .models import make_embeddings
 
 ALLOWED = (".pdf", ".txt", ".md")
+IMAGES = (".png", ".jpg", ".jpeg", ".webp")
 log = logging.getLogger("agent")
+
+
+def sniff_image(data: bytes) -> str | None:
+    """The image type (mime) from the first bytes of the file, or None if it is not a PNG, JPEG or WebP.
+    The file name can lie; the first bytes cannot."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def extract_pages(filename: str, data: bytes) -> list[tuple[int | None, str]]:

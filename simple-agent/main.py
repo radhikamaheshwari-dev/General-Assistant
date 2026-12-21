@@ -4,8 +4,12 @@
   GET  /api/threads                  list conversations
   GET  /api/threads/{id}/messages    saved history of one conversation
   POST /api/threads/{id}/chat        send a message; the answer streams back as server-sent events
-  POST /api/threads/{id}/upload      upload a PDF/text file: small ones go straight to the model, large ones into Qdrant
+  POST /api/threads/{id}/upload      upload a PDF/text file (small ones go straight to the model, large ones into Qdrant), a CSV/XLSX table (analysed with code in a sandbox) or an image (described once by the vision model)
+  GET  /api/threads/{id}/images/{name}   an image uploaded in that conversation (the page shows it as a thumbnail)
   GET  /api/threads/{id}/files       files uploaded in that conversation
+  POST /api/threads/{id}/approve     approve, edit or reject an action that is waiting for a person (R20); continues the paused run (event stream)
+  GET  /api/threads/{id}/outputs     files the agent created in that conversation (after approval)
+  GET  /api/threads/{id}/outputs/{name}   download one of them
   GET  /api/config                   which model, tools and skills are switched on
   GET  /api/tools                    every tool the model is offered (from config.yaml and registered ones)
   POST /api/tools                    register an HTTP API as a tool, described by a JSON schema (usable from the next message)
@@ -28,15 +32,17 @@ import json
 import logging
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from agent import documents, knowledge
 from agent.config import ROOT, load_settings
-from agent.documents import ALLOWED, DocumentStore
+from agent.datafiles import DATA, profile, read_tables
+from agent.documents import ALLOWED, IMAGES, DocumentStore, sniff_image
 from agent.graph import build_agent
 from agent.http_tools import CustomTools, public
 from agent.knowledge import KnowledgeBase
@@ -59,6 +65,10 @@ def show_logs_in_the_terminal():
 
 class ChatIn(BaseModel):
     message: str
+
+
+class ApproveIn(BaseModel):
+    decisions: list[dict]            # [{"id": <call id>, "decision": "approve" | "reject", "args": {...edited...}, "reason": "..."}]
 
 
 class ToolIn(BaseModel):
@@ -115,8 +125,8 @@ def load_configured_knowledge(settings, kb: KnowledgeBase):
                         f"Is Ollama running with the embedding model, and Qdrant? It will be tried again at the next start.")
 
 
-def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=TOOLS_DIR, skills_dir=SKILLS_DIR) -> FastAPI:
-    """llm / embeddings / client can be passed in (the tests do this); normally everything is built from config.yaml."""
+def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=TOOLS_DIR, skills_dir=SKILLS_DIR, vision_llm=None) -> FastAPI:
+    """llm / vision_llm / embeddings / client can be passed in (the tests do this); normally everything is built from config.yaml."""
     show_logs_in_the_terminal()
     settings = settings or load_settings()
     threads = ThreadStore(settings.db_path)
@@ -125,7 +135,7 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
     kb = KnowledgeBase(settings, embeddings, client)
     knowledge.set_store(kb)                                       # the search_knowledge tool finds it here
     load_configured_knowledge(settings, kb)                       # knowledge bases that config.yaml asks for ("knowledge:")
-    agent = build_agent(settings, llm=llm, tools_dir=tools_dir, skills_dir=skills_dir)
+    agent = build_agent(settings, llm=llm, tools_dir=tools_dir, skills_dir=skills_dir, vision_llm=vision_llm)
     custom = CustomTools(settings.db_path)
     runlog = RunLog(settings.db_path)
 
@@ -143,7 +153,8 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
     @app.get("/api/config")
     def config():
         model = settings.llm.groq_model if settings.llm.provider == "groq" else settings.llm.gemini_model
-        return {"provider": settings.llm.provider, "model": model, "skills": settings.agent.skills,
+        return {"provider": settings.llm.provider, "model": model, "vision_model": agent.vision_name if agent.vision_ready() else None,
+                "skills": settings.agent.skills,
                 "tools": [{"name": t.name, "description": t.description.split("\n")[0]} for t in agent.tools]}
 
     # ---- tools: see them, register an HTTP API as a new one, test it, remove it --------------------------
@@ -201,6 +212,8 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
     @app.post("/api/threads/{thread_id}/chat")
     def chat(thread_id: str, body: ChatIn):
         threads.ensure(thread_id)
+        if agent.pending(thread_id):
+            raise HTTPException(409, "An action is waiting for your approval in this conversation. Approve, edit or reject it first.")
         threads.title_from_first_message(thread_id, body.message)
 
         rec = Recorder(runlog, thread_id, "message", body.message)
@@ -216,19 +229,119 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+    @app.post("/api/threads/{thread_id}/approve")
+    def approve(thread_id: str, body: ApproveIn):
+        """R20: the person's decision on an action that paused the run. The decisions are the first events of the run's log; then it continues."""
+        need_thread(thread_id)
+        try:
+            waiting, answers = agent.approval_answers(thread_id, body.decisions)
+        except ValueError as e:
+            raise HTTPException(409 if "Nothing is waiting" in str(e) else 400, str(e))
+        title = "Approval: " + ", ".join(f"{answers[c['id']]['decision']} {c['name']}" for c in waiting)
+        rec = Recorder(runlog, thread_id, "approval", title)
+
+        def events():
+            try:
+                yield sse(rec.stamp({"type": "run_start", "run_id": rec.run_id, "message": title}))
+                for event in agent.resume(thread_id, waiting, answers):
+                    yield sse(rec.stamp(event))
+            finally:
+                rec.close()
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/threads/{thread_id}/outputs")
+    def outputs_list(thread_id: str):
+        need_thread(thread_id)
+        return [{"name": n, "url": f"/api/threads/{thread_id}/outputs/{quote(n)}"} for n in agent.outputs.names(thread_id)]
+
+    @app.get("/api/threads/{thread_id}/outputs/{name}")
+    def output_file(thread_id: str, name: str):
+        need_thread(thread_id)
+        path = agent.outputs.path(thread_id, name)
+        if not path:
+            raise HTTPException(404, "No such file in this conversation")
+        # always a download, never shown by the browser itself: an HTML file the agent wrote must not run inside this page's origin
+        return FileResponse(path, filename=name, headers={"X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox"})
+
     def record_upload(thread_id: str, name: str, mode: str, chunks: int, line: str) -> str:
         rec = Recorder(runlog, thread_id, "upload", name)
         rec.stamp({"type": "file", "name": name, "mode": mode, "chunks": chunks, "text": line})
         rec.close()
         return rec.run_id
 
+    def upload_image(thread_id: str, name: str, data: bytes):
+        """R11: an image is not embedded. The vision model looks at the picture once (as an image block) and writes a description;
+        the conversation keeps the description, the picture is kept for the thumbnail and for the look_at_image tool."""
+        if not agent.vision_ready():
+            raise HTTPException(400, "Images are read by Gemini, and GEMINI_API_KEY is not set. Add it to .env and restart (see README).")
+        if not data:
+            raise HTTPException(400, "The file is empty")
+        limit = settings.documents.max_image_mb
+        if len(data) > limit * 1024 * 1024:
+            raise HTTPException(400, f"The image is {len(data) / 1024 / 1024:.1f} MB; the limit is {limit} MB (documents.max_image_mb in config.yaml)")
+        mime = sniff_image(data)
+        if not mime:
+            raise HTTPException(400, "This does not look like a PNG, JPEG or WebP image (the file name says it is one, the file itself does not).")
+        started = time.time()
+        try:
+            description = agent.add_image(thread_id, name, data, mime)
+        except Exception as e:                                   # Gemini unreachable, rate-limited, key rejected, ...
+            raise HTTPException(502, f"The vision model ({agent.vision_name}) could not read the image: {type(e).__name__}: {e}")
+        threads.add_file(thread_id, name, 0)
+        line = (f"{name} ({len(data) / 1024:.0f} KB): an image. It was sent once, as an image block, to the vision model ({agent.vision_name}), "
+                f"which wrote a {len(description):,}-character description in {time.time() - started:.0f} s. The conversation keeps that description "
+                f"(no embeddings, no Qdrant, the picture is not sent again); the model calls look_at_image for a detail the description misses.")
+        log.info(line)
+        return {"file": name, "mode": "image", "chunks": 0, "description": description,
+                "url": f"/api/threads/{thread_id}/images/{quote(name)}", "log": line,
+                "run_id": record_upload(thread_id, name, "image", 0, line)}
+
+    @app.get("/api/threads/{thread_id}/images/{name}")
+    def image(thread_id: str, name: str):
+        need_thread(thread_id)
+        found = agent.image(thread_id, name)
+        if not found:
+            raise HTTPException(404, "No such image in this conversation")
+        return Response(found[0], media_type=found[1], headers={"Cache-Control": "private, max-age=3600"})
+
+    def upload_data(thread_id: str, name: str, data: bytes):
+        """R12: a CSV / XLSX table is not embedded. It is kept as it is, the conversation gets a short preview, and the analyze_data
+        tool runs the model's code on the whole file in a sandbox."""
+        limit = settings.documents.max_data_mb
+        if not data:
+            raise HTTPException(400, "The file is empty")
+        if len(data) > limit * 1024 * 1024:
+            raise HTTPException(400, f"The file is {len(data) / 1024 / 1024:.1f} MB; the limit for tables is {limit} MB (documents.max_data_mb in config.yaml)")
+        try:
+            sheets = read_tables(name, data)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        preview = profile(name, sheets)
+        agent.add_data(thread_id, name, data, preview)
+        threads.add_file(thread_id, name, 0)
+        rows = sum(len(d) for d in sheets.values())
+        shape = ", ".join(f"{len(d):,} rows x {d.shape[1]} columns" + (f" ('{s}')" if len(sheets) > 1 else "") for s, d in sheets.items())
+        line = (f"{name} ({len(data) / 1024:.0f} KB): a table, {shape}. Not chunked, no embeddings, no Qdrant. The file is kept as it is; the model sees "
+                f"only the column names and the first rows, and calls analyze_data to calculate on the whole file with Python in the sandbox.")
+        log.info(line)
+        return {"file": name, "mode": "data", "chunks": 0, "rows": rows, "profile": preview, "log": line,
+                "run_id": record_upload(thread_id, name, "data", 0, line)}
+
     @app.post("/api/threads/{thread_id}/upload")
     def upload(thread_id: str, file: UploadFile = File(...)):
         need_thread(thread_id)
+        if agent.pending(thread_id):
+            raise HTTPException(409, "An action is waiting for your approval in this conversation. Approve, edit or reject it first.")
         name = file.filename or "upload"
-        if not name.lower().endswith(ALLOWED):
-            raise HTTPException(400, f"Only {', '.join(ALLOWED)} files are supported")
+        if not name.lower().endswith(ALLOWED + IMAGES + DATA):
+            raise HTTPException(400, f"Only {', '.join(ALLOWED + IMAGES + DATA)} files are supported")
         data = file.file.read()
+        if name.lower().endswith(IMAGES):
+            return upload_image(thread_id, name, data)
+        if name.lower().endswith(DATA):
+            return upload_data(thread_id, name, data)
         limit = settings.documents.max_upload_mb
         if not data:
             raise HTTPException(400, "The file is empty")

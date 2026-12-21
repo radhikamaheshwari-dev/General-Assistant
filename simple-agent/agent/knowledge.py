@@ -1,12 +1,4 @@
 """Named knowledge bases: several documents loaded once, shared by every conversation, searched with HYBRID retrieval.
-
-  load      file -> sections (by headings) -> chunks -> Ollama embeddings -> Qdrant  (+ the text itself in SQLite)
-  search    two searches, then one merged ranking:
-              1. by meaning   - the question's Ollama embedding against the chunks' embeddings (Qdrant)
-              2. by words     - BM25, a classic keyword score (done here, on the text in SQLite)
-              merged with reciprocal rank fusion: a chunk scores 1/(60+rank) in each list, and the scores are added.
-            A chunk both searches like rises to the top; an exact word (a product code, a name) that the embedding misses is still found.
-  cite      every chunk knows its file and its section, so answers can say  [policy.md > Refunds / Late requests]
 """
 import logging
 import math
@@ -28,7 +20,6 @@ RRF_K = 60                                   # the usual constant of reciprocal 
 WIDE = 12                                    # how many candidates each of the two searches contributes
 
 
-# ---- 1. sections ------------------------------------------------------------------------------------------
 HEADING = [re.compile(r"^(#{1,6})\s+(.+?)\s*#*$"),                                    # markdown:  ## Late requests
            re.compile(r"^(\d+(?:\.\d+)*)[.)]?\s+([A-Z][^\n]{2,70})$"),                # numbered:  2.1 Refund window
            re.compile(r"^([A-Z][A-Z0-9 ,&/'-]{3,60})$")]                              # ALL CAPS:  REFUNDS
@@ -79,7 +70,7 @@ def split_sections(pages: list[tuple[int | None, str]]) -> list[dict]:
     return [{"section": s["section"], "page": s["page"], "text": "\n".join(s["lines"]).strip()} for s in sections if "".join(s["lines"]).strip()]
 
 
-# ---- 2. keyword search (BM25) ----------------------------------------------------------------------------------
+#keyword search (BM25) 
 def words(text: str) -> list[str]:
     return re.findall(r"\w+", text.lower())
 
@@ -111,7 +102,7 @@ def fuse(*rankings: list[str]) -> list[str]:
     return sorted(score, key=lambda key: -score[key])
 
 
-# ---- 3. the store ----------------------------------------------------------------------------------------------
+#3. the store 
 class KnowledgeBase:
     def __init__(self, settings, embeddings, client: QdrantClient | None = None, chunk_size: int = 1000):
         import os

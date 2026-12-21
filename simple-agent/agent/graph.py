@@ -14,20 +14,27 @@
   (agent.max_steps, the most tool rounds in one answer, is enforced by LangGraph's recursion limit in Agent.stream)
 """
 import logging
+import os
 import time
 from typing import Annotated, Iterator, TypedDict
+from urllib.parse import quote
 
 from langchain_core.messages import (AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage)
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
+from langgraph.types import Command, interrupt
 
+from . import datafiles as datafiles_module
+from . import images as images_module
+from . import outputs as outputs_module
 from .citations import check_citations, fix_request
 from .config import Settings
 from . import memory as memory_module
 from .http_tools import CustomTools
 from .memory import Memory
-from .models import make_chat_model
+from .models import make_chat_model, make_vision_model
 from .registry import SKILLS_DIR, TOOLS_DIR, build_system_prompt, load_tools
 from .threads import make_checkpointer
 
@@ -47,6 +54,93 @@ def tokens_used(messages) -> int:
         if isinstance(m, AIMessage) and m.usage_metadata:
             total += m.usage_metadata.get("total_tokens", 0)
     return total
+
+
+PINNED = ("file_name", "indexed_file", "image_name", "data_name")     # messages that say "this file / image / table is in the conversation"
+TOOL_RESULT_CHARS = 4000                     # a tool result longer than this is cut when it is SENT to the model (the saved copy stays whole)
+SUMMARY_ID = "conversation-summary"          # the one saved message that holds the summary of the older part of a conversation
+SUMMARY_TO = 0.6                             # when the conversation is too long, older turns are summarised until it is down to 60% of the budget
+SUMMARY_PROMPT = ("You keep the memory of a long conversation between a user and an AI assistant. You are given the current summary (it may be empty) "
+                  "and the newest messages that are about to be forgotten. Write the updated summary: what the user asked for and wants, facts "
+                  "they stated about themselves or their work, decisions made, results and numbers found, and anything still unfinished. "
+                  "Keep names, numbers and file names exactly. Do not repeat the content of uploaded files. Plain text, no greeting, at most 250 words.")
+
+
+def est_tokens(m) -> int:
+    """A rough size of one message in tokens (about 4 characters each; the real count depends on the model)."""
+    size = len(text_of(m.content))
+    for call in getattr(m, "tool_calls", None) or []:
+        size += len(str(call.get("args", ""))) + len(call.get("name", ""))
+    return size // 4 + 4
+
+
+def is_summary(m) -> bool:
+    return isinstance(m, HumanMessage) and bool(m.additional_kwargs.get("conversation_summary"))
+
+
+def split_summary(messages):
+    """(summary text, id of the last message it covers, the other messages). The summary is saved in the conversation as one message."""
+    found = [m for m in messages if is_summary(m)]
+    rest = [m for m in messages if not is_summary(m)]
+    return (text_of(found[0].content), found[0].additional_kwargs.get("covers_until"), rest) if found else ("", None, rest)
+
+
+def turns(messages):
+    """Cut a message list into segments: a turn starts at each question; a note about a file, image or table is a segment of its own."""
+    segments = []
+    for i, m in enumerate(messages):
+        starts = isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix")
+        pinned = starts and any(m.additional_kwargs.get(k) for k in PINNED)
+        if starts or not segments:
+            segments.append({"messages": [m], "pinned": bool(pinned), "end": i})
+        else:
+            segments[-1]["messages"].append(m)
+            segments[-1]["end"] = i
+    return segments
+
+
+def seg_size(s) -> int:
+    return sum(est_tokens(m) for m in s["messages"])
+
+
+def render_for_summary(m) -> str:
+    """One message as a line of text for the summariser."""
+    body = " ".join(text_of(m.content).split())
+    if isinstance(m, ToolMessage):
+        return f"[tool {m.name} returned: {body[:300]}]"
+    uses = "".join(f" [used tool {c['name']}]" for c in getattr(m, "tool_calls", None) or [])
+    return f"{'User' if isinstance(m, HumanMessage) else 'Assistant'}: {body[:600]}{uses}"
+
+
+def covered_end(messages, covers_id) -> int:
+    """Index (in `messages`, which has no summary message) of the last message the summary already covers; -1 if none."""
+    return next((i for i, m in enumerate(messages) if covers_id and m.id == covers_id), -1)
+
+
+def fit_history(messages, budget: int):
+    """Choose the messages to SEND to the model so that they fit in `budget` tokens. The saved conversation is not changed.
+    Never sent: the summary message (its text goes into the system prompt instead) and the turns that summary already covers.
+    Kept always: the current question with everything after it, and the notes about uploaded files, images and tables.
+    Dropped first: the oldest earlier turns (a question with its answers and tool calls, always whole, so a tool call is never
+    cut from its result). Returns (messages to send, number dropped, tokens dropped); covered turns are not counted as dropped."""
+    _, covers, messages = split_summary(messages)
+    messages = [m.model_copy(update={"content": text_of(m.content)[:TOOL_RESULT_CHARS] + "\n... (cut: too long to send)"})
+                if isinstance(m, ToolMessage) and len(text_of(m.content)) > TOOL_RESULT_CHARS else m for m in messages]
+    last_covered = covered_end(messages, covers)
+    segments = turns(messages)
+    for s in segments[:-1]:
+        if s["end"] <= last_covered and not s["pinned"]:
+            s["dropped"], s["covered"] = True, True
+    total = sum(seg_size(s) for s in segments if not s.get("dropped"))
+    dropped = gone = 0
+    for s in segments[:-1] if budget else []:         # oldest first; the last segment is the current turn
+        if total <= budget:
+            break
+        if not s["pinned"] and not s.get("dropped"):
+            total -= seg_size(s)
+            dropped, gone, s["dropped"] = dropped + len(s["messages"]), gone + seg_size(s), True
+    kept = [m for s in segments if not s.get("dropped") for m in s["messages"]]
+    return kept, dropped, gone
 
 
 BAD_CALL_TRIES = 3                           # the model gets this many tries to write a valid tool call
@@ -76,12 +170,16 @@ def citation_retried(messages) -> bool:
     return False
 
 
-def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: int = 0, memory=None):
+def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: int = 0, memory=None, history_tokens: int = 0, approve=()):
     llm_with_tools = llm.bind_tools(tools)
 
     def agent(state: State):
         prompt = system_prompt + (memory() if memory else "")             # saved memory is read again at every model call
-        messages = [SystemMessage(prompt)] + state["messages"]
+        summary, _, _ = split_summary(state["messages"])
+        if summary:                                                       # the older part of a long conversation, in a few lines
+            prompt += "\n\nSummary of the earlier part of this conversation (those messages are no longer sent in full):\n" + summary
+        sent, _, _ = fit_history(state["messages"], history_tokens)    # older turns that do not fit are not sent (see fit_history)
+        messages = [SystemMessage(prompt)] + sent
         for attempt in range(1, BAD_CALL_TRIES + 1):
             try:
                 return {"messages": [llm_with_tools.invoke(messages)]}
@@ -91,20 +189,76 @@ def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: i
                 if not is_bad_tool_call(e) or attempt == BAD_CALL_TRIES:
                     raise
                 log.warning(f"The model wrote an invalid tool call (try {attempt} of {BAD_CALL_TRIES}): {str(e)[:200]}. Asking it again.")
-                messages = [SystemMessage(prompt)] + state["messages"] + [HumanMessage(
+                messages = [SystemMessage(prompt)] + sent + [HumanMessage(
                     "Your last tool call was rejected because it was invalid. Call the tool again with ALL its required arguments "
                     "filled in, or answer without the tool.")]
         raise RuntimeError("unreachable")
 
     graph = StateGraph(State)
     graph.add_node("agent", agent)
-    graph.add_node("tools", ToolNode(tools, handle_tool_errors=True))     
+    tool_node = ToolNode(tools, handle_tool_errors=True)                  # True = ANY tool error goes back to the model
+    gated = {x.name for x in tools if (x.metadata or {}).get("needs_approval")} | set(approve)    # tools that write: a person must approve first (R20)
+    checks = {x.name: (x.metadata or {}).get("validate") for x in tools}
+
+    def approve_gate(state: State):
+        """R20: before a write runs, the run PAUSES here (LangGraph interrupt, saved in SQLite) until a person approves, edits or rejects it.
+        The decision is written on the model's message (approved / rejected, and the edited arguments); the tools node obeys it."""
+        last = state["messages"][-1]
+        rejected, ask, edited, approved = {}, [], {}, []
+        for c in last.tool_calls:
+            if c["name"] in gated:
+                try:
+                    if checks.get(c["name"]):
+                        checks[c["name"]](c["args"])
+                    ask.append(c)
+                except ValueError as e:                                   # could never be done: back to the model, the person is not asked
+                    rejected[c["id"]] = {"by": "check", "reason": str(e)}
+        if ask:
+            answers = interrupt({"calls": [{"id": c["id"], "name": c["name"], "args": c["args"]} for c in ask]}) or {}
+            for c in ask:
+                a = answers.get(c["id"]) or {}
+                if a.get("decision") == "approve":
+                    approved.append(c["id"])
+                    if isinstance(a.get("args"), dict):
+                        edited[c["id"]] = a["args"]
+                else:
+                    rejected[c["id"]] = {"by": "user", "reason": a.get("reason", "")}
+        calls = [{**c, "args": edited.get(c["id"], c["args"])} for c in last.tool_calls]
+        kwargs = {**last.additional_kwargs, "approved": approved, "rejected": rejected}
+        return {"messages": [last.model_copy(update={"tool_calls": calls, "additional_kwargs": kwargs})]}      # same id: replaces the saved message
+
+    def run_tools(state: State, config: RunnableConfig):
+        """Runs the tool calls of the last model message, except the ones a person rejected: those get an answer that says so."""
+        last = state["messages"][-1]
+        rejected = last.additional_kwargs.get("rejected", {})
+        out = []
+        run = [c for c in last.tool_calls if c["id"] not in rejected]
+        if run:
+            out += tool_node.invoke({"messages": [last.model_copy(update={"tool_calls": run})]}, config)["messages"]
+        for c in last.tool_calls:
+            if c["id"] in rejected:
+                r = rejected[c["id"]]
+                if r["by"] == "user":
+                    text = f"The user REJECTED this action ({c['name']}), so it was NOT done."
+                    if r.get("reason"):                       # a reason is feedback: change the work and ask again (the person approves the new version)
+                        text += (f" Their reason: {r['reason']}. Make a NEW version that fixes exactly this, and call {c['name']} again with it "
+                                 "(the user will be asked again). Do not repeat the rejected version.")
+                    else:                                     # no reason: do not guess, ask
+                        text += " They gave no reason. Do not try again yet: ask them briefly what they would like changed."
+                    out.append(ToolMessage(text, tool_call_id=c["id"], name=c["name"]))
+                else:
+                    out.append(ToolMessage("Error: " + r["reason"], tool_call_id=c["id"], name=c["name"], status="error"))
+        return {"messages": out}
+
+    graph.add_node("approve", approve_gate)
+    graph.add_node("tools", run_tools)
     graph.add_edge(START, "agent")
 
     def after_agent(state: State):
-        if getattr(state["messages"][-1], "tool_calls", None):            
-            return "tools"
-        return "cite" if knowledge_sources(state["messages"]) else END   
+        calls = getattr(state["messages"][-1], "tool_calls", None)          # (a saved file is a HumanMessage: no tool calls)
+        if calls:
+            return "approve" if any(c["name"] in gated for c in calls) else "tools"
+        return "cite" if knowledge_sources(state["messages"]) else END   # only answers that used the knowledge base are checked
 
     def cite(state: State):
         """Do the answer's citations match what the search returned? If not, send it back to the model, once."""
@@ -119,7 +273,8 @@ def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: i
         return "agent" if isinstance(last, HumanMessage) and last.additional_kwargs.get("citation_fix") else END
 
     graph.add_node("cite", cite)
-    graph.add_conditional_edges("agent", after_agent, {"tools": "tools", "cite": "cite", END: END})
+    graph.add_conditional_edges("agent", after_agent, {"tools": "tools", "approve": "approve", "cite": "cite", END: END})
+    graph.add_edge("approve", "tools")
     graph.add_conditional_edges("cite", after_cite, {"agent": "agent", END: END})
 
     def after_tools(state: State):                                        # over the token budget? then stop instead of asking the model again
@@ -137,7 +292,7 @@ def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: i
 
 
 def text_of(content) -> str:
-    """Message content is a string, or a list of blocks. Return just the text."""
+    """Message content is a string, or (Gemini) a list of blocks. Return just the text."""
     if isinstance(content, str):
         return content
     parts = []
@@ -152,7 +307,14 @@ def text_of(content) -> str:
 class Agent:
     """The compiled graph plus the two things the web app needs: stream an answer, and read a thread's history."""
     max_tokens = 0
+    vision_name = ""                      # the model that reads images
+    vision_ready = staticmethod(lambda: False)
+    images = None                         # the image store (agent/images.py)
+    data = None                           # the CSV / XLSX store (agent/datafiles.py)
+    outputs = None                        # files the agent created (agent/outputs.py)
     memory = None                         # the long-term Memory store (set by build_agent)
+    history_tokens = 0                    # most tokens of conversation sent to the model (0 = all); set by build_agent
+    summarizer = None                     # function(system, text) -> summary text, written by the chat model (None = just drop old turns)
 
     def __init__(self, graph, max_steps: int, tools=(), rebuild=None):
         self.graph, self.max_steps, self.base_tools, self.extra_tools, self._rebuild = graph, max_steps, list(tools), [], rebuild
@@ -170,10 +332,12 @@ class Agent:
         if self._rebuild:
             self.graph = self._rebuild(self.extra_tools)
 
-    def stream(self, thread_id: str, text: str) -> Iterator[dict]:
+    def stream(self, thread_id: str, text: str, resume=None) -> Iterator[dict]:
         """Send one user message; yield events as they happen:
            token {text} | tool_call {name,args} | tool_result {name,content,error} | log {text} | plan {steps} | error {message} | done
-           ('log' events are for the activity log in the page: where the time went, what was sent to the model)"""
+           | approval_request {calls} (the run is PAUSED, done has paused=true) | approval {...} | file_saved {name,size,url}
+           ('log' events are for the activity log in the page: where the time went, what was sent to the model)
+           resume=answers continues a paused run instead of starting a new message (see Agent.resume)"""
         # One tool round = 2 graph steps (agent, tools), so this allows max_steps tool rounds.
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 2 * self.max_steps}
         streamed = False                      # did the current model call already stream its text?
@@ -188,13 +352,32 @@ class Agent:
             log.info(text)                    # also printed in the terminal that runs the server
             return {"type": "log", "text": text}
 
-        tool_names, answer, failed, kb_sources = [], [], False, []
-        if self.memory:                       # R13: what the model is told from long-term memory in this run
+        tool_names, answer, failed, kb_sources, paused = [], [], False, [], False
+        if resume is not None:                # continuing a run that was paused for approval: pick up the question and the tools used so far
+            graph_input = Command(resume=resume)
+            earlier = self.graph.get_state(config).values.get("messages", [])
+            for m in reversed(earlier):
+                if isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix"):
+                    text = text_of(m.content)
+                    break
+                if isinstance(m, AIMessage):
+                    tool_names = [c["name"] for c in m.tool_calls if c["name"] not in ("remember", "propose_lesson")] + tool_names
+        else:
+            graph_input = {"messages": [HumanMessage(text)]}
+        if self.memory and resume is None:    # R13: what the model is told from long-term memory in this run
             used = self.memory.used_in_prompt()
             yield {"type": "memory_read", "counts": self.memory.counts(), "items": [f"[{m['kind']}] {m['text']}" for m in used][:20]}
+        if self.history_tokens and self.summarizer and resume is None:
+            yield from self.summarize_old_turns(thread_id, text, note)
+        if self.history_tokens and resume is None:               # tell the activity log when older messages are left out of what the model is sent
+            earlier = self.graph.get_state(config).values.get("messages", [])
+            _, dropped, gone = fit_history(earlier + [HumanMessage(text)], self.history_tokens)
+            if dropped:
+                yield note(f"This conversation is long: the {dropped} oldest messages (about {gone:,} tokens) are not sent to the model, so the request "
+                           f"stays under the provider's limit (agent.history_tokens = {self.history_tokens:,} in config.yaml). They are still saved and shown here. "
+                           f"Notes about uploaded files, images and tables are always sent.")
         try:
-            for mode, data in self.graph.stream({"messages": [HumanMessage(text)]}, config,
-                                                stream_mode=["messages", "updates"]):
+            for mode, data in self.graph.stream(graph_input, config, stream_mode=["messages", "updates"]):
                 if mode == "messages":        # a piece of the model's answer
                     chunk, meta = data
                     if meta.get("langgraph_node") == "agent" and isinstance(chunk, AIMessageChunk) and text_of(chunk.content):
@@ -205,6 +388,13 @@ class Agent:
                         yield {"type": "token", "text": text_of(chunk.content)}
                     continue
                 for node, update in data.items():         # a graph node finished
+                    if node == "__interrupt__":           # the approval gate paused the run: a person must decide
+                        for item in update:
+                            calls = item.value["calls"]
+                            paused = True
+                            yield note("Paused: waiting for your approval of " + ", ".join(c["name"] for c in calls) + ". Nothing has been done yet.")
+                            yield {"type": "approval_request", "calls": calls}
+                        continue
                     if not isinstance(update, dict):
                         continue
                     for msg in update.get("messages", []):
@@ -244,6 +434,8 @@ class Agent:
                                 yield {"type": "plan", "steps": msg.artifact["plan"]}    # the checklist in the page ticks off
                             yield {"type": "tool_result", "name": msg.name, "content": text_of(msg.content)[:2000],
                                    "error": msg.status == "error"}
+                            if isinstance(msg.artifact, dict) and msg.artifact.get("file"):
+                                yield {"type": "file_saved", **msg.artifact["file"], "url": f"/api/threads/{thread_id}/outputs/{quote(msg.artifact['file']['name'])}"}
         except Exception as e:                    # includes GraphRecursionError (too many tool rounds)
             log.exception("agent run failed")
             if type(e).__name__ == "GraphRecursionError":
@@ -252,6 +444,9 @@ class Agent:
                 message = f"{type(e).__name__}: {e}"
             failed = True
             yield {"type": "error", "message": message}
+        if paused and not failed:                             # waiting for a person: the run is not finished (no citation check, no episode yet)
+            yield {"type": "done", "paused": True}
+            return
         if kb_sources and not failed:                         # the final answer used the knowledge base: report the check
             result = check_citations("".join(answer), kb_sources)
             yield note("Citation check passed: " + "; ".join(result["cited"]) if result["ok"] else
@@ -261,7 +456,7 @@ class Agent:
             # Memory is shared by every conversation, but an uploaded file belongs to ONE conversation. So when a file was involved
             # (searched with search_documents, or a small file sitting in the conversation) the note keeps no question and no answer.
             messages = self.graph.get_state({"configurable": {"thread_id": thread_id}}).values.get("messages", [])
-            has_file = any(isinstance(m, HumanMessage) and (m.additional_kwargs.get("file_name") or m.additional_kwargs.get("indexed_file")) for m in messages)
+            has_file = any(isinstance(m, HumanMessage) and (m.additional_kwargs.get("file_name") or m.additional_kwargs.get("indexed_file") or m.additional_kwargs.get("image_name") or m.additional_kwargs.get("data_name")) for m in messages)
             if "search_documents" in tool_names or has_file:
                 episode = f"Did a task with {', '.join(dict.fromkeys(tool_names))} on a file uploaded to a conversation (details not kept: the file is private to that conversation)"
             else:
@@ -271,12 +466,123 @@ class Agent:
             yield {"type": "memory_write", "action": "saved", "kind": "episode", "id": saved["id"], "text": saved["text"]}
         yield {"type": "done"}
 
+    def summarize_old_turns(self, thread_id: str, text: str, note) -> Iterator[dict]:
+        """When the conversation has outgrown history_tokens, the oldest turns are replaced by a SUMMARY: the chat model reads them
+        (with the earlier summary) and writes a short new one, which is saved in the conversation and sent in the system prompt from now on.
+        It cuts the conversation down to 60% of the budget, so this runs once every several questions, not at every one."""
+        config = {"configurable": {"thread_id": thread_id}}
+        summary, covers, rest = split_summary(self.graph.get_state(config).values.get("messages", []))
+        messages = rest + [HumanMessage(text)]
+        last_covered = covered_end(rest, covers)
+        segments = turns(messages)
+        fresh = lambda s: s["pinned"] or s["end"] > last_covered          # not yet covered by the summary (notes about files are never summarised)
+        total = sum(seg_size(s) for s in segments if fresh(s))
+        if total <= self.history_tokens:
+            return
+        cover = []
+        for s in segments[:-1]:                                            # oldest first; never the current question
+            if total <= int(self.history_tokens * SUMMARY_TO):
+                break
+            if not s["pinned"] and fresh(s):
+                cover.append(s)
+                total -= seg_size(s)
+        if not cover:
+            return
+        old = [m for s in cover for m in s["messages"]]
+        yield note(f"This conversation is long: summarising its {len(old)} oldest messages (about {sum(est_tokens(m) for m in old):,} tokens) with the chat model, "
+                   f"so they can be left out of the request (agent.history_tokens = {self.history_tokens:,}).")
+        try:
+            new = summary
+            lines = [render_for_summary(m) for m in old]
+            chunk = ""
+            for line in lines + [None]:                                    # long transcripts are folded into the summary a chunk at a time
+                if line is not None and len(chunk) + len(line) < 12000:
+                    chunk += line + "\n"
+                    continue
+                if chunk.strip():
+                    new = text_of(self.summarizer(SUMMARY_PROMPT, f"Current summary:\n{new or '(empty)'}\n\nNewest messages:\n{chunk}")).strip()
+                chunk = (line or "") + "\n"
+            if not new:
+                raise ValueError("the model returned an empty summary")
+        except Exception as e:                                             # rate limit, network ...: the old turns are simply left out (fit_history)
+            log.warning(f"Could not summarise the conversation: {e}")
+            yield note(f"Could not summarise ({type(e).__name__}: {str(e)[:150]}): the oldest messages are simply left out of the request instead.")
+            return
+        message = HumanMessage(new[:3000], id=SUMMARY_ID, additional_kwargs={"conversation_summary": True, "covers_until": old[-1].id})
+        self.graph.update_state(config, {"messages": [message]}, as_node="agent")     # same id as before = the old summary is replaced
+        yield note(f"Summary saved ({len(new):,} characters). It is sent in the system prompt; the {len(old)} messages it replaces are still saved and shown here.")
+
+    def pending(self, thread_id: str) -> list[dict]:
+        """The actions waiting for a person's approval in this conversation: [{id, name, args}]. Saved with the thread, so it survives a restart."""
+        found = []
+        for task in self.graph.get_state({"configurable": {"thread_id": thread_id}}).tasks:
+            for item in task.interrupts:
+                found += item.value.get("calls", [])
+        return found
+
+    def approval_answers(self, thread_id: str, decisions: list[dict]) -> tuple[list[dict], dict]:
+        """Check the person's decisions against what is waiting. Returns (waiting calls, answers for the gate); raises ValueError if they do not fit."""
+        waiting = self.pending(thread_id)
+        if not waiting:
+            raise ValueError("Nothing is waiting for approval in this conversation")
+        by_id = {d.get("id"): d for d in decisions}
+        answers = {}
+        for call in waiting:
+            d = by_id.get(call["id"])
+            if not d or d.get("decision") not in ("approve", "reject"):
+                raise ValueError(f"Say 'approve' or 'reject' for {call['name']} (id {call['id']})")
+            answers[call["id"]] = {"decision": d["decision"], "reason": str(d.get("reason") or "")[:300]}
+            if d["decision"] == "approve" and d.get("args") is not None:
+                if not isinstance(d["args"], dict):
+                    raise ValueError("The edited arguments must be an object")
+                answers[call["id"]]["args"] = d["args"]
+        return waiting, answers
+
+    def resume(self, thread_id: str, waiting: list[dict], answers: dict) -> Iterator[dict]:
+        """Continue a paused run with the person's decisions. The decisions are the FIRST events of the run (so the log shows the approval
+        before anything it allowed), then the run goes on: the approved action runs, a rejected one is reported to the model."""
+        for call in waiting:
+            a = answers[call["id"]]
+            yield {"type": "approval", "id": call["id"], "name": call["name"], "decision": a["decision"], "reason": a["reason"],
+                   "edited": "args" in a and a["args"] != call["args"], "args": a.get("args", call["args"])}
+        yield from self.stream(thread_id, "", resume=answers)
+
     def add_document(self, thread_id: str, filename: str, text: str):
         """A small file goes straight to the model: its full text is saved in the conversation as a message,
         so the model reads it on every later turn. (No chunking, no embeddings, no Qdrant.)"""
         message = HumanMessage(f"[The user uploaded the file '{filename}'. Its full content follows.]\n\n{text}",
                                additional_kwargs={"file_name": filename})
         # as_node="agent": save the message without running the model (nothing is scheduled to run next)
+        self.graph.update_state({"configurable": {"thread_id": thread_id}}, {"messages": [message]}, as_node="agent")
+
+    def add_image(self, thread_id: str, filename: str, data: bytes, mime: str) -> str:
+        """The vision model (Gemini) looks at the picture ONCE, as an image block, and writes a detailed description. The picture is kept
+        in the image store; the conversation gets only the description, so later questions are answered by the chat model and
+        the picture is not sent again. For a detail the description misses, the model calls look_at_image. Returns the description."""
+        description = text_of(images_module.look(self.images.vision(), data, mime, images_module.DESCRIBE)).strip()[:images_module.MAX_DESCRIPTION]
+        if not description:
+            raise ValueError("the vision model returned no description")
+        self.images.add(thread_id, filename, mime, data, description)
+        message = HumanMessage(f"[The user uploaded the image '{filename}'. You cannot see the picture itself. This detailed description of it was "
+                               f"written when it was uploaded:]\n\n{description}\n\n[If the description is not enough to answer a question, "
+                               f"call look_at_image with the file name '{filename}' and the exact question.]",
+                               additional_kwargs={"image_name": filename, "image_description": description})
+        self.graph.update_state({"configurable": {"thread_id": thread_id}}, {"messages": [message]}, as_node="agent")
+        return description
+
+    def image(self, thread_id: str, filename: str) -> tuple[bytes, str] | None:
+        """The bytes and type of an image uploaded to this conversation (the page shows it as a thumbnail)."""
+        found = self.images.get(thread_id, filename)
+        return (found["data"], found["mime"]) if found else None
+
+    def add_data(self, thread_id: str, filename: str, data: bytes, profile_text: str):
+        """A CSV / XLSX table: NOT chunked, NOT embedded. The file is kept as it is; the conversation gets only a short preview
+        (columns and the first rows) so the model can write correct code, and the analyze_data tool runs that code on the whole file."""
+        self.data.add(thread_id, filename, data, profile_text)
+        message = HumanMessage(f"[The user uploaded the data file '{filename}'. You cannot see all of it, only this preview. To answer any question "
+                               f"that needs numbers from it (totals, averages, counts, groups, rankings), call analyze_data with the file name "
+                               f"'{filename}' and Python code. Never calculate by hand.]\n\n{profile_text}",
+                               additional_kwargs={"data_name": filename, "data_profile": profile_text})
         self.graph.update_state({"configurable": {"thread_id": thread_id}}, {"messages": [message]}, as_node="agent")
 
     def add_indexed_note(self, thread_id: str, filename: str, chunks: int):
@@ -291,7 +597,18 @@ class Agent:
         state = self.graph.get_state({"configurable": {"thread_id": thread_id}})
         out = []
         for m in state.values.get("messages", []):
-            if isinstance(m, HumanMessage) and m.additional_kwargs.get("indexed_file"):
+            if isinstance(m, HumanMessage) and m.additional_kwargs.get("image_name"):
+                name = m.additional_kwargs["image_name"]
+                out.append({"role": "image", "text": f"🖼 {name} (the model has a description of it, and looks at the picture again only when needed)",
+                            "name": name, "description": m.additional_kwargs.get("image_description", ""),
+                            "url": f"/api/threads/{thread_id}/images/{quote(name)}"})
+            elif is_summary(m):
+                out.append({"role": "summary", "text": "🧠 Earlier messages were summarised (the model gets this summary instead of them)", "summary": text_of(m.content)})
+            elif isinstance(m, HumanMessage) and m.additional_kwargs.get("data_name"):
+                name = m.additional_kwargs["data_name"]
+                out.append({"role": "data", "text": f"📊 {name} (a table: the model sees a preview and calculates with code)",
+                            "name": name, "profile": m.additional_kwargs.get("data_profile", "")})
+            elif isinstance(m, HumanMessage) and m.additional_kwargs.get("indexed_file"):
                 out.append({"role": "file", "text": f"📎 {m.additional_kwargs['indexed_file']} (large file: searched when you ask, not sent in full)"})
             elif isinstance(m, HumanMessage) and m.additional_kwargs.get("file_name"):
                 out.append({"role": "file", "text": f"📎 {m.additional_kwargs['file_name']} (sent to the model as it is)"})
@@ -299,14 +616,21 @@ class Agent:
                 out.append({"role": "user", "text": text_of(m.content)})
             elif isinstance(m, AIMessage):
                 out.append({"role": "assistant", "text": text_of(m.content),
-                            "tool_calls": [{"name": c["name"], "args": c["args"]} for c in m.tool_calls]})
+                            "tool_calls": [{"name": c["name"], "args": c["args"],
+                                            "approval": ("approved" if c["id"] in m.additional_kwargs.get("approved", []) else
+                                                         "rejected" if c["id"] in m.additional_kwargs.get("rejected", {}) else None)} for c in m.tool_calls]})
             elif isinstance(m, ToolMessage):
                 note = m.artifact.get("log") if isinstance(m.artifact, dict) else None
-                out.append({"role": "tool", "name": m.name, "text": text_of(m.content)[:2000], "error": m.status == "error", "log": note})
+                saved = m.artifact.get("file") if isinstance(m.artifact, dict) else None
+                out.append({"role": "tool", "name": m.name, "text": text_of(m.content)[:2000], "error": m.status == "error", "log": note,
+                            "file": {**saved, "url": f"/api/threads/{thread_id}/outputs/{quote(saved['name'])}"} if saved else None})
+        waiting = [c for task in state.tasks for item in task.interrupts for c in item.value.get("calls", [])]
+        if waiting:                                    # a paused run: the page shows the approval card again (also after a restart)
+            out.append({"role": "approval", "calls": waiting})
         return out
 
 
-def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SKILLS_DIR) -> Agent:
+def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SKILLS_DIR, vision_llm=None) -> Agent:
     """Assemble everything from config: model + tools + skills + saved state."""
     tools = load_tools(settings.agent.tools, tools_dir)
     llm, prompt, saver = llm or make_chat_model(settings), build_system_prompt(settings, skills_dir), make_checkpointer(settings.db_path)
@@ -314,10 +638,35 @@ def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SK
     mem = Memory(settings.db_path)
     memory_module.set_store(mem)                                       # the remember / propose_lesson tools find it here
 
+    made = []
+
+    def vision():
+        """The model that reads images: Gemini. Made only when an image is uploaded, so a Groq-only setup needs no Gemini key."""
+        if vision_llm is not None:
+            return vision_llm
+        if settings.llm.provider == "gemini":
+            return llm                                                 # the chat model is already Gemini
+        if not made:
+            made.append(make_vision_model(settings))
+        return made[0]
+
     def rebuild(extra):
-        return build_graph(llm, tools + extra, prompt, saver, settings.agent.max_tokens, mem.block)
+        return build_graph(llm, tools + extra, prompt, saver, settings.agent.max_tokens, mem.block, settings.agent.history_tokens, settings.agent.approve)
 
     agent = Agent(rebuild([]), settings.agent.max_steps, tools, rebuild)
     agent.max_tokens, agent.memory = settings.agent.max_tokens, mem
+    agent.history_tokens = settings.agent.history_tokens
+    if settings.agent.summarize_history:             # the chat model also writes the summary of the older part of a long conversation
+        agent.summarizer = lambda system, user: text_of(llm.invoke([SystemMessage(system), HumanMessage(user)]).content)
+    agent.outputs = outputs_module.OutputStore(settings.db_path.parent / "outputs")      # files the agent creates, after approval (R20)
+    outputs_module.set_store(agent.outputs)
+    agent.images = images_module.ImageStore(settings.db_path)
+    agent.images.vision = vision                                       # add_image and the look_at_image tool ask this model
+    images_module.set_store(agent.images)
+    agent.data = datafiles_module.DataStore(settings.db_path)           # CSV / XLSX files; the analyze_data tool reads them here
+    agent.data.timeout, agent.data.memory_mb = settings.documents.data_timeout_s, settings.documents.data_memory_mb
+    datafiles_module.set_store(agent.data)
+    agent.vision_ready = lambda: vision_llm is not None or settings.llm.provider == "gemini" or bool(os.environ.get("GEMINI_API_KEY"))
+    agent.vision_name = settings.llm.gemini_model if vision_llm is None else "the vision model"
     agent.use_tools(CustomTools(settings.db_path).tools())            # tools registered earlier from the page / the API
     return agent

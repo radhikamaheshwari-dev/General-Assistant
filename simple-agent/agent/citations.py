@@ -1,7 +1,5 @@
 """Citation check for answers that use the knowledge bases.
 
-The search_knowledge tool labels every passage  [file > section].  The answer must cite what it uses in exactly that form,
-and may only cite passages that the search really returned in this answer. Anything else is an invented source.
 """
 import re
 

@@ -7,7 +7,7 @@ A small general-purpose chat agent built with LangGraph. About 1,900 lines of Py
 - **Vector database:** the Qdrant **server**, run from its Docker image.
 - **Conversations:** saved in a SQLite file.
 
-## What it does (the 8 requirements)
+## What it does (the first 8 requirements; the later R-numbers are explained below)
 
 | # | Requirement | Where | Proven by |
 |---|---|---|---|
@@ -22,8 +22,8 @@ A small general-purpose chat agent built with LangGraph. About 1,900 lines of Py
 
 Also covered from the assignment email, each explained below: **R2** (agent loop with limits), **R3** (register a tool at runtime), **R13** (memory),
 **R19** (run log, plan checklist and timeline), **R8** (knowledge bases, hybrid search, checked citations) and **R1** (a use case defined only by configuration).
-R9 and R10 (small files straight to the model, large files through Qdrant) are the file routes in "How it works". **Not done:** R4 (MCP), R5, R6, R7, R11, R12, R14 (an editable plan),
-R15, R16 (a verifier that gives verdicts), R17, R18 and R20 (approvals): do not claim them.
+R9 and R10 (small files straight to the model, large files through Qdrant) are the file routes in "How it works". **Not done:** R4 (MCP), R5, R6, R7, R14 (an editable plan),
+R15, R16 (a verifier that gives verdicts), R17 and R18 (charts and diagrams): do not claim them. **R11** (image upload), **R12** (CSV / XLSX analysis) and **R20** (human approval before a file is written) are done, see below.
 
 ### R2: the agent loop, with limits
 Reason, call tools, observe, repeat until done. Three guards, all in `config.yaml` under `agent:`
@@ -31,6 +31,7 @@ Reason, call tools, observe, repeat until done. Three guards, all in `config.yam
 - `max_tokens` (100,000): most tokens one answer may use, **all its model calls added up** (the token counts the model reports). Over that, a final `stop` step
   ends the answer with an explanation; the next question starts with a fresh budget. `0` switches the limit off.
 - A tool that fails (bad arguments, HTTP 500, a crash) does not stop the run: the error text goes back to the model, which can fix the call and go on.
+- If the provider itself refuses a tool call the model wrote wrongly (Groq: `Tool call validation failed ... missing properties`), the model is asked again, up to 3 tries; the nudge is not kept in the conversation. Other provider errors (rate limits, bad keys) are not retried.
 
 Proof: `test_R2_a_run_of_eleven_tool_calls_recovers_from_a_tool_error` (11 tool calls, one fails, the run recovers),
 `test_R2_token_limit_stops_the_answer_...`, `test_the_token_limit_counts_the_numbers_a_real_gemini_response_reports`.
@@ -82,6 +83,7 @@ Four kinds, kept in the SQLite file and shared by **all** conversations (`agent/
 - The agent saves with the `remember` tool (facts and preferences) and `propose_lesson`. A **lesson stays pending and is not used until you approve it** on the Memory screen (🧠 in the sidebar), where you can also view, edit, add and delete everything.
 - At every model call the saved facts, preferences, approved lessons and the latest 5 episodes are added to the system prompt. A run starts with a `memory_read` event (what was loaded) and each save is a `memory_write` event, so both show in the timeline.
 - Proof: `test_R13_a_preference_and_an_approved_lesson_from_thread_one_change_thread_two` (two conversations; a pending lesson has no effect, the approved one does), plus tests for edit/delete, refusal of bad input, restart, and episodes.
+- **Files stay private to their conversation, and so do their episodes:** when a task searched an uploaded file (or a small file is in the conversation), the episode keeps no question and no answer, only the tool used. Otherwise the answer's first words would carry the file's content into every other conversation through memory (this really happened in a first-run test). Facts and preferences you ask it to remember are shared by design.
 - Memory is plain text the model is told to follow. It is not private: do not store secrets in it (the tool description says so, but nothing enforces it).
 
 ### R8: knowledge bases, hybrid search, checked citations
@@ -104,6 +106,51 @@ AGENT_CONFIG=configs/support-desk.yaml python -m uvicorn main:create_app --facto
 Nothing in `agent/` or `main.py` differs for it. Proof in `tests/test_use_cases.py`: the helpdesk answers from its documents with a checked citation; the general assistant and the helpdesk are the same `create_app` with different files;
 **one build** handles three unrelated requests (summarise an uploaded file, write a script, a calculation); and a **brand-new recipe assistant is made inside the test from only a config file, a skill, a document and one new tool file**.
 Not covered: MCP servers as part of a use case (R4 is not built).
+
+### R11: image upload (the answer uses what the image contains)
+Click 📎 and pick a `.png`, `.jpg`, `.jpeg` or `.webp` (up to `documents.max_image_mb`, 5 MB).
+- **Describe once.** At upload, the vision model (Gemini, `llm.gemini_model`) receives the picture **as an image block** (`{"type": "image_url", ...}`) and writes a structured inventory (scene, objects and layout, actions, all text word for word, tables and charts, uncertainties). The prompt is `DESCRIBE` in `agent/images.py`: edit it there. That takes a few seconds, once.
+- **The conversation keeps the description, not the picture.** The description is saved as a text message (`You cannot see the picture itself. This description was written when it was uploaded: ...`). Your chat model (Groq, or any other) answers every question from it. No picture is sent again, so there is no extra latency or tokens per question, and Groq never needs to see an image.
+- **Look again when needed.** If the description lacks a detail, the model calls the tool `look_at_image(file_name, question)`: the original picture is sent to the vision model once more with that one question. The Activity log shows each call.
+- The picture itself is kept in SQLite (`images` table) for the thumbnail and for `look_at_image`. The page shows the thumbnail and a fold-out "What the model was told about this image".
+- Gemini is only needed when an image is uploaded. With `provider: groq` and no `GEMINI_API_KEY`, an upload is refused with a plain message; text work is unaffected. If Gemini fails (quota, key), the upload returns an error and nothing is saved.
+- The first bytes of the file are checked (a text file renamed `x.png` is refused). Other conversations never see the image, its description or its thumbnail, and `look_at_image` only finds images of its own conversation.
+- Memory: a task done on an image keeps no question or answer text in memory (memory is shared, the image is not).
+- Trade-off: a description is a summary. A question about something it did not mention needs the `look_at_image` call (one more vision call, so a bit slower for that question).
+- Proof: `tests/test_images.py` (the exact bytes reach the vision model as an image block, once; the chat model never receives a picture; later questions do not call the vision model again; `look_at_image` sends the original bytes again; privacy between conversations; restart; refusal of fake, empty, oversized and unsupported images; a failing vision model saves nothing) and `test_gemini_receives_the_image_as_picture_data_once_and_never_again` in `tests/test_models.py` (the real Gemini client sends inline picture data once). **Not yet verified:** a real description from real Gemini of a real photo: that first run is yours.
+
+### R12: CSV / XLSX analysed with code in a sandbox, never embedded
+Click 📎 and pick a `.csv` or `.xlsx` file (up to `documents.max_data_mb`, 10 MB). Install the two libraries once: `pip install pandas openpyxl`.
+- **Not embedded.** Numbers cannot be searched by meaning, they have to be calculated, so the table is not chunked and Qdrant is not used. The file is kept as it is (SQLite, one copy per conversation).
+- **The model sees only a preview**: the sheet names, columns with their types and the first 5 rows. It cannot see (or guess from) the other rows.
+- **The model writes code, the sandbox runs it.** For any total, average, count, grouping or ranking the model calls `analyze_data(file_name, code)`. The code runs on the WHOLE file with `df` (first sheet), `sheets` (all sheets), `pd` and `np` ready; whatever it prints comes back. If the code fails, the model gets the error message and tries again. The chat shows the code and its result.
+- **The sandbox** (`agent/sandbox.py` starts `agent/sandbox_runner.py` as a separate process): the code is checked before it runs (no `open`, `eval`, `getattr`, dunder names, `read_*`/`to_*` file methods, no modules except pandas, numpy, math, statistics, datetime, json, re, collections, itertools, decimal, fractions, functools, string, calendar, operator); it runs with a short list of builtins, an empty environment (no keys), no network, no file writes, a time limit (`documents.data_timeout_s`, 20 s) and a memory limit (`documents.data_memory_mb`).
+  **Honest limit:** this is sensible hardening for code a model wrote, not a perfect jail against a determined attacker. For a service open to the public, also run the whole app in a container.
+- The file belongs to its conversation (another conversation gets "No data file named ..."). A task on a table keeps no question or answer text in memory.
+- **Proof** (`tests/test_data.py`): the numbers the tool returns are compared with the same numbers computed another way: a CSV of 240 rows (revenue per region, total, row count, mean) against plain Python and `Decimal`, and a two-sheet XLSX against values read cell by cell with openpyxl. Other tests: no embedding call is made; the conversation holds only the preview (a marker in the last row never appears); 13 kinds of forbidden code are refused; an endless loop and a memory bomb are stopped; a failing program is corrected by the model; restart; fake, empty, binary, header-only and oversized files are refused; BOM and latin-1 CSVs are read.
+- **Not yet verified:** a real Groq model writing correct pandas for your file. Offline tests use a scripted model that writes the code.
+
+### R20: the agent asks a person before it writes a file
+The agent has a `write_file` tool (`.md .txt .csv .json .html .svg .py`, up to 200,000 characters). It is a WRITE action, so it never happens on the model's say-so:
+- **The run pauses.** After the model asks for `write_file`, the graph goes to an `approve` step that calls LangGraph's `interrupt(...)`. Nothing has been written. The pause is saved in SQLite with the thread, so it survives a server restart.
+- **The page shows a card** with the file name and the full content in editable boxes, Approve / Reject, and an optional reason. **Approve** writes exactly what is in the box (so you can fix the text first). **Reject** writes nothing. **With a reason**, the model is told the reason and asked to write a revised version and call `write_file` again: you get a new card for the revision and can reject again or approve (only an approved version is ever written). **Without a reason** it is not retried: the model asks what to change.
+- **A request that could never work** (a bad file name, a type that is not allowed, too large) goes straight back to the model as an error. You are not asked about something that cannot succeed.
+- **The conversation waits.** While a card is open, a new message or upload gets "An action is waiting for your approval" (HTTP 409). Decide first.
+- **Airtight twice:** the graph will not reach the tool without the approval step, AND `write_file` itself refuses unless the graph marked that exact call as approved. Even a wrong routing in the graph cannot write a file.
+- **The log proves it.** The run log has an `approval_request` event, then an `approval` event (approve/reject, who, edited or not), and only then `tool_result` and `file_saved`. `tests/test_approval.py` replays every saved run and checks that no `file_saved` ever comes without an approval before it. After a reload the card (or the result and the Download link) is rebuilt from the saved thread.
+- **Files** are kept per conversation in `data/outputs/<thread>/` and offered as downloads: `GET /api/threads/<id>/outputs` (list) and `/outputs/<name>`. Downloads are always sent as attachments (`Content-Security-Policy: sandbox`, `nosniff`), so a generated `.html` or `.svg` is never run by the page.
+- **Other tools can need approval too:** list their names under `agent.approve` in `config.yaml` (for example a tool registered with R3). The card then shows their arguments as editable JSON.
+- **Honest limits:** one decision card per paused step (two writes in one model message are decided together; a partial decision is refused). Text formats only. `write_file` adds about 250 tokens to every request. Showing an SVG or chart on the page is R17, not this requirement.
+- Proof: `tests/test_approval.py` (17 tests): no file before approval, the order of events, edit, reject, reject with a reason then revise and ask again, reject with no reason then ask, restart while paused, the 409 and 400 rules, bad names, two writes at once, the tool refusing without an approval mark, and the audit above.
+
+### Long conversations (a summary instead of the whole thread)
+Every question re-sends the conversation to the model, and Groq's free tier refuses a request over about 8,000 tokens (error 413, "Request too large"). The prompt and tool definitions already use about 2,000, so an old thread eventually fails. Now:
+- Only the newest turns that fit in `agent.history_tokens` (4,500) are sent. The saved thread and the page still show everything.
+- When the thread outgrows that, the **oldest turns are replaced by a summary** written by the chat model (`agent.summarize_history`, on by default). The summary is saved in the thread (one message, replaced each time, shown as a fold-out) and sent in the system prompt. It cuts the thread down to 60% of the budget, so a summary is written once every few questions, not at every one. Each new summary starts from the previous one.
+- Always sent, never summarised: the current question and the notes about uploaded files, images and tables. A tool call is never separated from its result. A single tool result is cut to 4,000 characters when sent (the saved copy stays whole).
+- If the summary cannot be written (rate limit), the oldest turns are simply left out and the answer still comes. The Activity log says what happened.
+- Trade-off: a summary is lossy. A detail from 30 questions ago may be missing; long-term memory and uploaded files are not affected. Set `history_tokens: 0` to send everything (fine for Gemini or a paid plan).
+- Proof: `tests/test_history.py` (12 tests), including an 80-turn thread with the real config that stays under 8,000 tokens where it would otherwise be over.
 
 ## Run it
 
@@ -128,9 +175,9 @@ Prefer the terminal? `python chat_cli.py` (add `/upload some.pdf` inside the cha
 
 ### Choosing Gemini or Groq
 
-Gemini is the default (it also reads images, which this project will need later). Edit `llm.provider` in `config.yaml`
+Gemini is the default. Images are always read by Gemini (see R11), even when Groq writes the answers, so `GEMINI_API_KEY` is needed only for image upload. Edit `llm.provider` in `config.yaml`
 (`gemini` or `groq`), or switch without editing: `LLM_PROVIDER=groq python -m uvicorn ...`.
-Only the key of the provider you use is needed. Model names change often; if one is rejected, copy a current name from the
+Only the key of the provider you use is needed (plus `GEMINI_API_KEY` if you upload images). Model names change often; if one is rejected, copy a current name from the
 provider's console into `groq_model` / `gemini_model`. Free tiers have per-minute and per-day limits, so rate-limit (429)
 errors are retried automatically (`llm.max_retries`). Free tiers may use your prompts for training: do not upload confidential files.
 
@@ -161,7 +208,8 @@ prints the time at which each piece of an answer arrives.
      of it on every later turn (PDF pages are marked `[page N]`). It works even when Ollama and Qdrant are not running.
    - **Large file:** cut into ~1000-character chunks (PDFs keep their page numbers), each chunk is embedded by Ollama and stored
      in Qdrant together with the thread id. The `search_documents` tool embeds the question, asks Qdrant for the closest chunks
-     **of that thread only**, and returns them labelled `[file, page N]`.
+     **of that thread only**, and returns them labelled `[file, page N]`. The conversation also gets a one-line note that the large file exists (never its text),
+     so the model knows to call `search_documents` and not the shared `search_knowledge`.
    The route depends on the length of the **text**, not on the size in MB: a 20 MB PDF made of pictures has little text, so it is a small file.
    Files up to `documents.max_upload_mb` (100 MB) are accepted; a big one takes minutes to embed, and the terminal shows progress.
    The upload answer says which route was used (`"mode": "direct"` or `"indexed"`) and the page's **Activity log** repeats it. Trade-off: a small file's tokens are sent again
@@ -188,15 +236,18 @@ prints the time at which each piece of an answer arrives.
 | `agent/runlog.py` | the saved run log: every event with its number and time |
 | `agent/threads.py` | thread list, uploaded-file list, SQLite state saver |
 | `agent/http_tools.py` | tools registered at runtime: validate the schema, call the API, save in SQLite |
-| `agent/models.py` | the one place that knows Groq, Gemini and Ollama |
+| `agent/models.py` | the one place that knows Groq, Gemini (chat and images) and Ollama |
+| `agent/datafiles.py`, `agent/sandbox.py`, `agent/sandbox_runner.py` | CSV / XLSX store and preview; the sandbox that runs the model's code on them |
+| `agent/images.py` | image describe prompt, the image store (SQLite), and the call to the vision model |
+| `agent/outputs.py` | the files the agent writes (R20): name and size checks, one folder per conversation |
 | `agent/config.py` | reads `config.yaml` and `.env` |
 | `main.py` | web server (routes are listed at the top of the file) |
 | `check_stream.py` | prints when each piece of a real answer arrives (streaming diagnostic) |
-| `tools/*.py` | `web_search`, `search_documents`, `search_knowledge`, `calculator`, `current_time`, `update_plan`, `remember` (+ `propose_lesson`) |
+| `tools/*.py` | `web_search`, `search_documents`, `search_knowledge`, `calculator`, `current_time`, `update_plan`, `remember` (+ `propose_lesson`), `look_at_image`, `analyze_data`, `write_file` (needs approval) |
 | `configs/support-desk.yaml`, `examples/helpdesk/`, `skills/helpdesk-tone/` | the helpdesk use case (R1) |
 | `skills/cite-sources/SKILL.md` | an example skill |
 | `static/index.html` | the whole web page |
-| `tests/` | `test_e2e.py` (scenarios), `test_tools_api.py` (R2 loop, R3 registered tools, R13 memory, R19 run log), `test_models.py` (wiring), `test_knowledge.py` (R8), `test_use_cases.py` (R1), `test_live.py` (real services) |
+| `tests/` | `test_approval.py` (R20), `test_e2e.py` (scenarios), `test_tools_api.py` (R2 loop, R3 registered tools, R13 memory, R19 run log), `test_models.py` (wiring), `test_knowledge.py` (R8), `test_use_cases.py` (R1), `test_images.py` (R11), `test_data.py` (R12), `test_history.py` (long conversations), `test_live.py` (real services) |
 
 ## Add a capability without touching the agent
 
@@ -220,7 +271,7 @@ between `---` lines, then plain instructions) and add `my-skill` under `agent.sk
 ## Tests
 
 ```bash
-python -m pytest                        # 93 tests (+2 live ones, skipped), about 10 seconds, no keys, no internet, no Ollama
+python -m pytest                        # 169 tests (+2 live ones, skipped), about 10 seconds, no keys, no internet, no Ollama
 RUN_LIVE=1 python -m pytest tests/test_live.py -s     # the same scenarios against your real services
 ```
 
@@ -233,11 +284,11 @@ Tested with Python 3.13, langgraph 1.3, langchain-core 1.9, qdrant-client 1.20.
 
 - Answers are only as good as the chosen model. The offline tests prove the plumbing, not the quality of Groq's or Gemini's replies.
 - Search uses DuckDuckGo without a key; it can be rate-limited or blocked on some networks. Replace the body of `tools/web_search.py` to use another service.
-- Only `.pdf`, `.txt`, `.md`. A scanned PDF (no text layer) is refused with a message; there is no OCR.
-- The whole conversation is sent to the model each time (no trimming), so very long threads will eventually hit the model's limit.
+- Only `.pdf`, `.txt`, `.md`, the images `.png`, `.jpg`, `.jpeg`, `.webp` and the tables `.csv`, `.xlsx` (not `.xls`, not Google Sheets). A scanned PDF (no text layer) is refused with a message; there is no OCR.
+- Long conversations: older turns are summarised or left out of what is sent (see "Long conversations"), so the model may not remember a small detail from far back. The size estimate is about 4 characters per token, not an exact count.
 - No login: anyone who can open the page can see every conversation and register tools, and a registered tool makes the server call any URL it is given. Keep it on `localhost` (the default); do not start it with `--host 0.0.0.0`.
-- Registered tools are HTTP GET/POST only, with no approval step before a tool runs (human approval is a later requirement).
-- Not included yet: MCP servers, importing/exporting Claude skills, images, CSV analysis, an editable plan, a verifier, approvals before a tool runs. Never run against the real Gemini, Groq, Ollama or a Qdrant server in this build's testing (only scripted models, fake embeddings, in-memory Qdrant and a headless Chrome): the first real run is yours. In particular not yet verified: that they report token counts while streaming (the token limit needs those numbers; without them it simply never triggers).
+- Registered tools are HTTP GET/POST only. Approval before a tool runs exists for `write_file` and for any tool named in `agent.approve` (R20); the others run without asking.
+- Not included yet: MCP servers, importing/exporting Claude skills, an editable plan, a verifier, charts and diagrams on the page. Never run against the real Gemini, Groq, Ollama or a Qdrant server in this build's testing (only scripted models, fake embeddings, in-memory Qdrant and a headless Chrome): the first real run is yours. In particular not yet verified: that they report token counts while streaming (the token limit needs those numbers; without them it simply never triggers).
 
 ## Troubleshooting
 

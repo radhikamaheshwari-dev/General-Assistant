@@ -217,7 +217,7 @@ def test_web_api_end_to_end(settings, qdrant):
     app = create_app(settings, llm=ScriptedModel(script=script), embeddings=HashEmbeddings(), client=qdrant)
     c = TestClient(app)
     try:
-        assert {t["name"] for t in c.get("/api/config").json()["tools"]} == {"web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson"}
+        assert {t["name"] for t in c.get("/api/config").json()["tools"]} == {"web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson", "look_at_image", "analyze_data", "write_file"}
         assert c.get("/").status_code == 200
 
         tid = c.post("/api/threads").json()["id"]
@@ -232,7 +232,7 @@ def test_web_api_end_to_end(settings, qdrant):
         assert types(events)[0] == "tool_call" and types(events)[-1] == "done"
         assert answer(events) == "Paid leave is 24 days."
 
-        assert [m["role"] for m in c.get(f"/api/threads/{tid}/messages").json()] == ["user", "assistant", "tool", "assistant"]
+        assert [m["role"] for m in c.get(f"/api/threads/{tid}/messages").json() if m["role"] != "file"] == ["user", "assistant", "tool", "assistant"]
         assert c.get("/api/threads").json()[0]["title"] == "How many days of paid leave?"
         assert c.get("/api/threads/nope/messages").status_code == 404
     finally:
@@ -315,7 +315,9 @@ def test_a_large_file_still_goes_through_qdrant(settings):
     r = upload(c, tid, "policy.txt", POLICY.encode())
     assert r.json()["mode"] == "indexed" and r.json()["chunks"] >= 1
     assert qdrant.collection_exists(settings.qdrant.collection)
-    assert [m["role"] for m in c.get(f"/api/threads/{tid}/messages").json() if m["role"] == "file"] == [], "not added to the conversation"
+    note = [m for m in c.get(f"/api/threads/{tid}/messages").json() if m["role"] == "file"]
+    assert len(note) == 1 and "large file" in note[0]["text"] and "policy.txt" in note[0]["text"], "only a short note is added to the conversation"
+    assert POLICY.split(".")[0] not in note[0]["text"], "the file's text itself is not in the conversation"
     assert c.get(f"/api/threads/{tid}/files").json()[0]["chunks"] >= 1
 
 
