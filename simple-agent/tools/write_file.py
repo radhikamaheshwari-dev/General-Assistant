@@ -19,13 +19,11 @@ def validate(args: dict):
 @tool(response_format="content_and_artifact")
 def write_file(file_name: str, content: str, config: RunnableConfig, state: Annotated[dict, InjectedState],
                tool_call_id: Annotated[str, InjectedToolCallId]) -> tuple[str, dict]:
-    """Create a document for the user. USE THIS whenever they ask you to generate, write, create, draft, prepare or save a report, document,
-    article, essay, summary document, notes, CSV, HTML page, SVG drawing, JSON or script: a report is a FILE, even if they never say "file" or
-    name this tool. Do the research first (web_search, search_documents ...), then call this once with the finished document. Do not answer
-    with the report in the chat instead. For a short question or a quick summary in the chat, do not use it.
-    The user is shown the file name and the full content and must APPROVE before anything is written; they may edit it or reject it.
-    file_name: for example report.md (allowed endings: .md .txt .csv .json .html .svg .py; no folders). content: the whole text of the file.
-    Write the complete content once, in this call; do not paste it again in your answer. If the user rejects it with a reason, call this tool again with a revised version that fixes the reason. If there is no reason, ask them what to change. After the user decides, say briefly what happened."""
+    """Create a file for the user: a report, notes, CSV, PDF, HTML, SVG, JSON or script. Use it whenever they ask you to generate, write, create or save
+    a report, document or file: a report is a FILE even if they never say "file". Do the research first, then call it once with the finished document.
+    The user must APPROVE before anything is written (they may edit or reject it). file_name: for example report.md (.md .txt .pdf .csv .json .html
+    .svg .py; no folders). For a PDF write the content as Markdown (# headings, - bullets, **bold**, | tables |). content: the whole text, written once:
+    do not repeat it in your answer. If the user rejects it with a reason, call again with a revised version; with no reason, ask what to change."""
     approved = [m for m in state["messages"] if getattr(m, "tool_calls", None)][-1].additional_kwargs.get("approved", [])
     if tool_call_id not in approved:                 # the approval gate in the graph marks every call the user approved
         raise ValueError("This write was not approved by the user, so nothing was written.")

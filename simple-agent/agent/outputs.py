@@ -6,7 +6,7 @@ checks the approval again before it calls save().
 import re
 from pathlib import Path
 
-ALLOWED = (".md", ".txt", ".csv", ".json", ".html", ".svg", ".py")
+ALLOWED = (".md", ".txt", ".pdf", ".csv", ".json", ".html", ".svg", ".py")      # .pdf: the text is Markdown and is turned into a PDF (agent/pdf.py)
 MAX_CHARS = 200_000
 NAME = re.compile(r"^[\w .-]{1,80}$")                 # letters, digits, space . _ - (no slashes: a name can never point outside the folder)
 
@@ -38,7 +38,11 @@ class OutputStore:
         path = self._path(thread_id, name)
         path.parent.mkdir(parents=True, exist_ok=True)
         replaced = path.exists()
-        path.write_text(content, encoding="utf-8")
+        if name.lower().endswith(".pdf"):
+            from . import pdf
+            path.write_bytes(pdf.render(content, title=name.rsplit(".", 1)[0].replace("_", " ")))
+        else:
+            path.write_text(content, encoding="utf-8")
         return path.stat().st_size, replaced
 
     def path(self, thread_id: str, name: str) -> Path | None:

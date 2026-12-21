@@ -47,8 +47,12 @@ class AgentSettings(BaseModel):
     max_tokens: int = 100000          # most tokens one answer may use, all its model calls added up (0 = no limit)
     summarize_history: bool = True    # replace the older turns with a short summary written by the chat model (False = just leave them out)
     approve: list[str] = []           # tools that need a person's approval before they run (write_file always does; add others here)
-    history_tokens: int = 4500        # most tokens of conversation sent to the model per call; older turns are left out (0 = send everything)
-    tools: list[str] = ["web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson", "look_at_image", "analyze_data", "write_file"]
+    force_file: bool = True           # a request for a report / document / file MUST end in write_file (the person approves it), the model cannot answer in chat instead
+    file_request: str = ""            # your own regular expression for "this request wants a file" ("" = the built-in one in agent/graph.py)
+    force_visual: bool = True         # a request for a chart / diagram / dashboard, or "explain how X works", MUST end in make_chart or show_visual
+    visual_request: str = ""          # your own regular expression for "this request wants a picture" ("" = the built-in one in agent/graph.py)
+    history_tokens: int = 4000        # most tokens of conversation sent to the model per call; older turns are left out (0 = send everything)
+    tools: list[str] = ["web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson", "look_at_image", "analyze_data", "write_file", "make_chart", "show_visual"]
     skills: list[str] = []
     system_prompt: str = "You are a helpful assistant."
 

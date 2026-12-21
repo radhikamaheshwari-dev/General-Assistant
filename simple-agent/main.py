@@ -10,6 +10,8 @@
   POST /api/threads/{id}/approve     approve, edit or reject an action that is waiting for a person (R20); continues the paused run (event stream)
   GET  /api/threads/{id}/outputs     files the agent created in that conversation (after approval)
   GET  /api/threads/{id}/outputs/{name}   download one of them
+  GET  /api/threads/{id}/visuals     the charts, diagrams and dashboards the agent showed in that conversation (R17)
+  GET  /api/threads/{id}/visuals/{vid}   one of them as a locked page (open it in a tab of its own; ?download=1 saves it as .html)
   GET  /api/config                   which model, tools and skills are switched on
   GET  /api/tools                    every tool the model is offered (from config.yaml and registered ones)
   POST /api/tools                    register an HTTP API as a tool, described by a JSON schema (usable from the next message)
@@ -30,16 +32,18 @@
 """
 import json
 import logging
+import re
 import time
 from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from agent import documents, knowledge
+from agent import visuals as visuals_module
 from agent.config import ROOT, load_settings
 from agent.datafiles import DATA, profile, read_tables
 from agent.documents import ALLOWED, IMAGES, DocumentStore, sniff_image
@@ -255,6 +259,26 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
     def outputs_list(thread_id: str):
         need_thread(thread_id)
         return [{"name": n, "url": f"/api/threads/{thread_id}/outputs/{quote(n)}"} for n in agent.outputs.names(thread_id)]
+
+    @app.get("/api/threads/{thread_id}/visuals")
+    def visuals_list(thread_id: str):
+        need_thread(thread_id)
+        return [{**v, "url": f"/api/threads/{thread_id}/visuals/{v['id']}"} for v in agent.visuals.list(thread_id)]
+
+    @app.get("/api/threads/{thread_id}/visuals/{vid}")
+    def visual_page(thread_id: str, vid: str, download: int = 0):
+        """A chart / diagram / dashboard, as a page. It is made by a model, so it is NEVER trusted: the headers lock it. `sandbox` (without allow-same-origin)
+        gives it its own empty identity, even when it is opened in a tab of its own, and `default-src 'none'` forbids every request to any server."""
+        need_thread(thread_id)
+        v = agent.visuals.get(thread_id, vid)
+        if not v:
+            raise HTTPException(404, "No such picture in this conversation")
+        headers = {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+                   "Content-Security-Policy": ("sandbox allow-scripts; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                                               "font-src data:; base-uri 'none'; form-action 'none'")}
+        if download:
+            headers["Content-Disposition"] = f'attachment; filename="{re.sub(r"[^A-Za-z0-9_.-]+", "_", v["title"])[:60] or vid}.html"'
+        return HTMLResponse(visuals_module.as_document(v["title"], v["content"]), headers=headers)
 
     @app.get("/api/threads/{thread_id}/outputs/{name}")
     def output_file(thread_id: str, name: str):

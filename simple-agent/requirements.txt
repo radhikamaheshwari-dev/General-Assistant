@@ -11,8 +11,9 @@ langchain-text-splitters>=1.0
 qdrant-client>=1.15
 # Files and internet search
 pypdf>=5.0
-pandas>=2.0               
-openpyxl>=3.1             
+reportlab>=4.0            # writes the .pdf files the agent creates (agent/pdf.py)
+pandas>=2.0               # CSV / XLSX analysis (R12)
+openpyxl>=3.1             # lets pandas read .xlsx
 ddgs>=9.0
 # Web server
 fastapi>=0.115
@@ -21,6 +22,6 @@ python-multipart>=0.0.9
 # Config and tests
 python-dotenv>=1.0
 pyyaml>=6.0
-tzdata                          
+tzdata                          # time zone data (Windows has none built in)
 pytest>=8.0
 httpx>=0.27

@@ -14,6 +14,7 @@
   (agent.max_steps, the most tool rounds in one answer, is enforced by LangGraph's recursion limit in Agent.stream)
 """
 import logging
+import re
 import os
 import time
 from typing import Annotated, Iterator, TypedDict
@@ -29,6 +30,7 @@ from langgraph.types import Command, interrupt
 from . import datafiles as datafiles_module
 from . import images as images_module
 from . import outputs as outputs_module
+from . import visuals as visuals_module
 from .citations import check_citations, fix_request
 from .config import Settings
 from . import memory as memory_module
@@ -149,7 +151,7 @@ BAD_CALL_TRIES = 3                           # the model gets this many tries to
 def is_bad_tool_call(error: Exception) -> bool:
     """True for the provider's refusal of an invalid tool call (Groq: 'Tool call validation failed ...')."""
     text = str(error).lower()
-    return "tool call validation failed" in text or "failed to call a function" in text or "tool_use_failed" in text
+    return "tool call validation failed" in text or "failed to call a function" in text or "tool_use_failed" in text or "request.tool_choice" in text or "tool choice is required" in text or "did not call a tool" in text
 
 
 def knowledge_sources(messages) -> list:
@@ -170,7 +172,107 @@ def citation_retried(messages) -> bool:
     return False
 
 
-def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: int = 0, memory=None, history_tokens: int = 0, approve=()):
+# A request for a document. "generate a report", "write me an essay", "create a CSV", "save this as a file" ask for a FILE. A question about a report that
+# already exists ("what does the report say", "write a summary of the document") does not: at most 3 words may stand between the verb and the thing.
+_VERBS = r"(?:generate|write|create|draft|prepare|make|produce|compose|build|export|put together|give me|i need|i want|need|want)"
+_THINGS = r"(?:report|document|essay|article|memo|write-?up|brief|notes|csv|pdf|txt|spreadsheet|html page|svg|markdown|readme|file)s?"
+FILE_REQUEST = (rf"\b{_VERBS}\b(?:\s+[\w'-]+){{0,3}}?\s+{_THINGS}\b"
+                r"|\b(?:as|into|to|in) an? (?:[\w.]+ )?(?:file|report|document|pdf|txt)\b|\bsave (?:it|this|that|the (?:answer|result|results|report))\b")
+# A request for a picture: "make a bar chart of ...", "draw a diagram of ...", "build a dashboard", and "explain how X works" (R18: the answer is a visual).
+_DRAW_VERBS = r"(?:generate|make|create|draw|show|plot|build|give me|visuali[sz]e|sketch|design|illustrate)"
+_DRAW_THINGS = (r"(?:(?:bar|line|pie|column|area|scatter)\s*(?:chart|graph|plot)s?|charts?|graphs?|plots?|diagrams?|dashboards?|flow\s?charts?|infographics?|"
+                r"mind\s?maps?|visuali[sz]ations?|visuals?|illustrations?)")
+VISUAL_REQUEST = (rf"\b{_DRAW_VERBS}\b(?:\s+[\w'-]+){{0,3}}?\s+{_DRAW_THINGS}\b"
+                  r"|\bexplain\b[^.?!\n]{0,60}\bhow\b[^.?!\n]{0,60}\bworks?\b|\bhow (?:does|do|is|are)\b[^.?!\n]{0,60}\bwork\b"
+                  r"|\b(?:plot|visuali[sz]e|chart|graph)\s+(?:the|this|that|my|these|it)\b")
+DRAW_TOOLS = ("make_chart", "show_visual")
+DRAW_NOW = ("The research is finished. Call make_chart (numbers: a bar, line or pie chart) or show_visual (a diagram, dashboard or explainer) now, ONCE, "
+            "with the finished picture. Use only numbers you actually found: if you found no reliable numbers, call show_visual with a simple page that says "
+            "which figures are missing. Do not search again and do not answer in the chat.")
+BIG_ARG = 1500                  # a file's text or a page the model wrote, longer than this, is not sent again with the older turns (see slim)
+WRITE_NOW = ("The research is finished. Call write_file now, ONCE, with the file_name and the COMPLETE finished document in content, using what you found "
+             "above (if the user rejected a version, fix the reason they gave). Do not search again and do not answer in the chat.")
+TOOL_NOW = ("A tool call is required now. Call web_search (or another tool) to research, or the tool that makes what the user asked for "
+            "(write_file, make_chart or show_visual) if you already have what you need. Do not answer in the chat.")
+RESEARCH_ROUNDS = 2          # a document request may use other tools this many times (research), after that the model MUST call write_file
+
+
+def real_question(messages) -> int:
+    """Index of the person's latest real question (not a file/image/table note, the saved summary, or the citation retry). -1 if none."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix") and m.id != SUMMARY_ID \
+                and not any(m.additional_kwargs.get(k) for k in PINNED):
+            return i
+    return -1
+
+
+def file_mode(messages, pattern) -> str:
+    """What the model is ALLOWED to do on this step, decided by code and not left to the model:
+       auto       the model chooses (not a document request, or the document is already dealt with)
+       any        a document was asked for: the model must call a tool (research is fine), it cannot just answer in the chat
+       write_file the research is done (or the user rejected a version with a reason, or the file name was invalid): the model must call write_file"""
+    i = real_question(messages)
+    if pattern is None or i < 0 or not pattern.search(text_of(messages[i].content)):
+        return "auto"
+    turn = messages[i + 1:]
+    writes = [m for m in turn if isinstance(m, ToolMessage) and m.name == "write_file"]
+    if writes:
+        last = text_of(writes[-1].content)
+        if sum(1 for m in writes if getattr(m, "status", "") == "error") >= 3:
+            return "auto"                  # it cannot get the file right: stop forcing, the model explains in the chat
+        if getattr(writes[-1], "status", "") == "error" or ("REJECTED" in last and "Their reason:" in last):
+            return "write_file"            # a bad name, or "make it shorter": a corrected version must come, and the person is asked again
+        return "auto"                      # written, or rejected with no reason (the model then asks what to change)
+    rounds = sum(1 for m in turn if isinstance(m, AIMessage) and m.tool_calls)
+    return "any" if rounds < RESEARCH_ROUNDS else "write_file"
+
+
+def visual_mode(messages, pattern) -> str:
+    """Like file_mode, for a request for a picture. auto = free; any = a tool must be called (research is fine); visual = make_chart or show_visual MUST be called."""
+    i = real_question(messages)
+    if pattern is None or i < 0 or not pattern.search(text_of(messages[i].content)):
+        return "auto"
+    turn = messages[i + 1:]
+    drawn = [m for m in turn if isinstance(m, ToolMessage) and m.name in DRAW_TOOLS]
+    if drawn:
+        failed = sum(1 for m in drawn if getattr(m, "status", "") == "error")
+        return "visual" if getattr(drawn[-1], "status", "") == "error" and failed < 2 else "auto"       # two failures: stop forcing, the model explains in the chat
+    rounds = sum(1 for m in turn if isinstance(m, AIMessage) and m.tool_calls)
+    return "any" if rounds < RESEARCH_ROUNDS else "visual"
+
+
+def slim(messages):
+    """What is SENT to the model (the saved conversation is not changed): a long text the model wrote in an OLDER turn (a report for write_file, a page for
+    show_visual) is replaced by a short note. It was already shown to the person, and sending it again with every later message would use up the token limit.
+    The current turn is kept whole, so the model can still revise the version that was just rejected."""
+    cut = real_question(messages)
+    out = []
+    for n, m in enumerate(messages):
+        if n < cut and isinstance(m, AIMessage) and m.tool_calls and any(
+                isinstance(v, str) and len(v) > BIG_ARG and k in ("content", "html") for c in m.tool_calls for k, v in c["args"].items()):
+            calls = [{**c, "args": {k: (f"[{len(v):,} characters, already given to the user, left out here]" if k in ("content", "html") and isinstance(v, str) and len(v) > BIG_ARG else v)
+                                   for k, v in c["args"].items()}} for c in m.tool_calls]
+            m = m.model_copy(update={"tool_calls": calls})
+        out.append(m)
+    return out
+
+
+def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: int = 0, memory=None, history_tokens: int = 0, approve=(), file_pattern=None, visual_pattern=None):
+    write_tool = next((x for x in tools if x.name == "write_file"), None)
+    draw_tools = [x for x in tools if x.name in DRAW_TOOLS]
+    can_file = file_pattern is not None and write_tool is not None
+    can_draw = visual_pattern is not None and bool(draw_tools)
+    can_force = can_file or can_draw
+    # On the forced step ONLY the tool(s) that make the result are offered: a provider (Groq) refuses a call to any other tool when a tool is required, and a
+    # model that still wants to search would make the run fail. With nothing else on offer there is nothing else it can call.
+    forced = {}
+    if can_force:
+        forced["any"] = llm.bind_tools(tools, tool_choice="any")
+    if can_file:
+        forced["write_file"] = llm.bind_tools([write_tool], tool_choice="write_file")
+    if can_draw:
+        forced["visual"] = llm.bind_tools(draw_tools, tool_choice="any")
     llm_with_tools = llm.bind_tools(tools)
 
     def agent(state: State):
@@ -178,21 +280,50 @@ def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: i
         summary, _, _ = split_summary(state["messages"])
         if summary:                                                       # the older part of a long conversation, in a few lines
             prompt += "\n\nSummary of the earlier part of this conversation (those messages are no longer sent in full):\n" + summary
-        sent, _, _ = fit_history(state["messages"], history_tokens)    # older turns that do not fit are not sent (see fit_history)
-        messages = [SystemMessage(prompt)] + sent
-        for attempt in range(1, BAD_CALL_TRIES + 1):
-            try:
-                return {"messages": [llm_with_tools.invoke(messages)]}
-            except Exception as e:
-                # The provider (Groq) can refuse a tool call the model wrote wrongly, for example one without a required argument.
-                # Nothing was saved, so asking again is safe: the model's next try is usually valid. Other errors are raised as before.
-                if not is_bad_tool_call(e) or attempt == BAD_CALL_TRIES:
-                    raise
-                log.warning(f"The model wrote an invalid tool call (try {attempt} of {BAD_CALL_TRIES}): {str(e)[:200]}. Asking it again.")
-                messages = [SystemMessage(prompt)] + sent + [HumanMessage(
-                    "Your last tool call was rejected because it was invalid. Call the tool again with ALL its required arguments "
-                    "filled in, or answer without the tool.")]
-        raise RuntimeError("unreachable")
+        sent, _, _ = fit_history(slim(state["messages"]), history_tokens)    # older turns that do not fit are not sent (see fit_history)
+        base = [SystemMessage(prompt)] + sent
+        mode, final = "auto", "write_file"
+        if can_file:
+            mode = file_mode(state["messages"], file_pattern)
+        if can_draw and not (can_file and file_pattern.search(text_of(state["messages"][max(real_question(state["messages"]), 0)].content))):
+            mode, final = visual_mode(state["messages"], visual_pattern), "visual"      # (a request for a document is dealt with first)
+
+        def ask(use: str):
+            """Call the model the way `use` says (auto / any / write_file). Up to BAD_CALL_TRIES tries. Returns (reply, None) or (None, the last error).
+            The provider (Groq) refuses a call it finds invalid: a tool call without a required argument, a tool that does not match tool_choice, or
+            text where a tool call was required ('Tool choice is required, but model did not call a tool'). Nothing was saved, so asking again is safe."""
+            nudge = {"write_file": WRITE_NOW, "visual": DRAW_NOW}.get(use)
+            messages = base + ([HumanMessage(nudge)] if nudge else [])                          # said on this call only, not saved in the conversation
+            error = None
+            for attempt in range(1, BAD_CALL_TRIES + 1):
+                try:
+                    reply = forced.get(use, llm_with_tools).invoke(messages)
+                    if use != "auto":
+                        reply.additional_kwargs["file_mode"] = use          # the page's log says that the code, not the model, required this
+                    return reply, None
+                except Exception as e:
+                    if not is_bad_tool_call(e):
+                        raise                                                 # any other error is raised as before
+                    error = e
+                    log.warning(f"The model's reply was refused (try {attempt} of {BAD_CALL_TRIES}, mode {use}): {str(e)[:200]}. Asking it again.")
+                    again = {"write_file": WRITE_NOW + " Your last attempt did not call write_file, and that is not allowed now.",
+                             "visual": DRAW_NOW + " Your last attempt did not call a drawing tool, and that is not allowed now.", "any": TOOL_NOW}.get(use, "Your last tool call was rejected because it was invalid. Call the tool again with ALL its required "
+                                                         "arguments filled in, or answer without the tool.")
+                    messages = base + [HumanMessage(again)]
+            return None, error
+
+        reply, error = ask(mode)
+        if reply is None and mode == "any":
+            # The model would not call any tool while researching. The research is not essential: go straight to the file, which is what the person asked for.
+            log.warning(f"The model did not call a tool while researching. Asking it to produce the result now ({final}).")
+            reply, error = ask(final)
+        if reply is None and mode == "auto":
+            raise error
+        if reply is None:
+            # It would not write the file either. Do not crash the run: let it answer freely this once.
+            log.warning(f"The model did not call the required tool ({str(error)[:160]}). Letting it answer without being forced.")
+            reply = llm_with_tools.invoke(base)
+        return {"messages": [reply]}
 
     graph = StateGraph(State)
     graph.add_node("agent", agent)
@@ -312,6 +443,7 @@ class Agent:
     images = None                         # the image store (agent/images.py)
     data = None                           # the CSV / XLSX store (agent/datafiles.py)
     outputs = None                        # files the agent created (agent/outputs.py)
+    visuals = None                        # charts, diagrams and dashboards the agent showed (agent/visuals.py)
     memory = None                         # the long-term Memory store (set by build_agent)
     history_tokens = 0                    # most tokens of conversation sent to the model (0 = all); set by build_agent
     summarizer = None                     # function(system, text) -> summary text, written by the chat model (None = just drop old turns)
@@ -335,7 +467,7 @@ class Agent:
     def stream(self, thread_id: str, text: str, resume=None) -> Iterator[dict]:
         """Send one user message; yield events as they happen:
            token {text} | tool_call {name,args} | tool_result {name,content,error} | log {text} | plan {steps} | error {message} | done
-           | approval_request {calls} (the run is PAUSED, done has paused=true) | approval {...} | file_saved {name,size,url}
+           | approval_request {calls} (the run is PAUSED, done has paused=true) | approval {...} | file_saved {name,size,url} | visual {id,title,kind,url}
            ('log' events are for the activity log in the page: where the time went, what was sent to the model)
            resume=answers continues a paused run instead of starting a new message (see Agent.resume)"""
         # One tool round = 2 graph steps (agent, tools), so this allows max_steps tool rounds.
@@ -399,6 +531,11 @@ class Agent:
                         continue
                     for msg in update.get("messages", []):
                         if node == "agent":
+                            if msg.additional_kwargs.get("file_mode"):
+                                fm = msg.additional_kwargs["file_mode"]
+                                yield note(("Picture request: " if fm == "visual" else "Document request: ") + (
+                                    "a tool must be called (the model cannot answer in the chat instead)" if fm == "any" else
+                                    "make_chart or show_visual is required now" if fm == "visual" else "write_file is required now, the person will be asked to approve it"))
                             if msg.tool_calls:
                                 answer.clear()
                             for call in msg.tool_calls:
@@ -434,6 +571,9 @@ class Agent:
                                 yield {"type": "plan", "steps": msg.artifact["plan"]}    # the checklist in the page ticks off
                             yield {"type": "tool_result", "name": msg.name, "content": text_of(msg.content)[:2000],
                                    "error": msg.status == "error"}
+                            if isinstance(msg.artifact, dict) and msg.artifact.get("visual"):
+                                v = msg.artifact["visual"]
+                                yield {"type": "visual", **v, "url": f"/api/threads/{thread_id}/visuals/{v['id']}"}      # the page opens it beside the chat
                             if isinstance(msg.artifact, dict) and msg.artifact.get("file"):
                                 yield {"type": "file_saved", **msg.artifact["file"], "url": f"/api/threads/{thread_id}/outputs/{quote(msg.artifact['file']['name'])}"}
         except Exception as e:                    # includes GraphRecursionError (too many tool rounds)
@@ -622,8 +762,10 @@ class Agent:
             elif isinstance(m, ToolMessage):
                 note = m.artifact.get("log") if isinstance(m.artifact, dict) else None
                 saved = m.artifact.get("file") if isinstance(m.artifact, dict) else None
+                pic = m.artifact.get("visual") if isinstance(m.artifact, dict) else None
                 out.append({"role": "tool", "name": m.name, "text": text_of(m.content)[:2000], "error": m.status == "error", "log": note,
-                            "file": {**saved, "url": f"/api/threads/{thread_id}/outputs/{quote(saved['name'])}"} if saved else None})
+                            "file": {**saved, "url": f"/api/threads/{thread_id}/outputs/{quote(saved['name'])}"} if saved else None,
+                            "visual": {**pic, "url": f"/api/threads/{thread_id}/visuals/{pic['id']}"} if pic else None})
         waiting = [c for task in state.tasks for item in task.interrupts for c in item.value.get("calls", [])]
         if waiting:                                    # a paused run: the page shows the approval card again (also after a restart)
             out.append({"role": "approval", "calls": waiting})
@@ -651,7 +793,9 @@ def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SK
         return made[0]
 
     def rebuild(extra):
-        return build_graph(llm, tools + extra, prompt, saver, settings.agent.max_tokens, mem.block, settings.agent.history_tokens, settings.agent.approve)
+        return build_graph(llm, tools + extra, prompt, saver, settings.agent.max_tokens, mem.block, settings.agent.history_tokens, settings.agent.approve,
+                           re.compile(settings.agent.file_request or FILE_REQUEST, re.I) if settings.agent.force_file else None,
+                           re.compile(settings.agent.visual_request or VISUAL_REQUEST, re.I) if settings.agent.force_visual else None)
 
     agent = Agent(rebuild([]), settings.agent.max_steps, tools, rebuild)
     agent.max_tokens, agent.memory = settings.agent.max_tokens, mem
@@ -660,6 +804,8 @@ def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SK
         agent.summarizer = lambda system, user: text_of(llm.invoke([SystemMessage(system), HumanMessage(user)]).content)
     agent.outputs = outputs_module.OutputStore(settings.db_path.parent / "outputs")      # files the agent creates, after approval (R20)
     outputs_module.set_store(agent.outputs)
+    agent.visuals = visuals_module.VisualStore(settings.db_path)                         # charts, diagrams, dashboards (R17, R18)
+    visuals_module.set_store(agent.visuals)
     agent.images = images_module.ImageStore(settings.db_path)
     agent.images.vision = vision                                       # add_image and the look_at_image tool ask this model
     images_module.set_store(agent.images)

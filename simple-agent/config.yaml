@@ -3,7 +3,7 @@
 llm:
   provider: groq                  # gemini | groq      (override without editing: LLM_PROVIDER=groq)
   groq_model: openai/gpt-oss-120b # model names change often; check the Groq console if one is rejected
-  gemini_model: gemini-3.5-flash-lite  # used for images only
+  gemini_model: gemini-3.5-flash-lite # check Google AI Studio if one is rejected
   gemini_thinking: low            # minimal | low | medium | high. Lower = the answer starts sooner (see README). "" = model default
   temperature: 0.2                # (Gemini 3 models ignore this)
   max_retries: 6                  # rate-limit (429) errors are retried with a wait instead of failing
@@ -31,9 +31,12 @@ database: data/agent.db           # SQLite file: conversation threads and their 
 agent:
   max_steps: 12                   # most tool rounds in one answer (stops runaway loops)
   max_tokens: 100000              # most tokens one answer may use, all its model calls added up; then it stops with a message (0 = no limit)
+  force_file: true                # a request for a report / document / file MUST end in write_file (a person approves it): the code requires it, the model cannot answer in chat instead.
+                                  # Switch off if your provider rejects tool_choice. file_request: "" = built-in pattern, or give your own regular expression.
+  force_visual: true              # a request for a chart / diagram / dashboard, or "explain how X works", MUST end in make_chart or show_visual (the code requires it)
   approve: []                     # extra tools that need a person's approval before they run. write_file always does (it is a write action):
                                   # the run pauses, the page shows a card, and you approve, edit or reject. Example: approve: [my_post_tool]
-  history_tokens: 4500            # most tokens of the conversation sent to the model per call (about 4 characters = 1 token). Older turns that do not fit are
+  history_tokens: 4000            # most tokens of the conversation sent to the model per call (about 4 characters = 1 token). Older turns that do not fit are
                                   # left out of what is SENT (they stay saved and visible). Groq's free tier allows 8,000 tokens per request, and the
                                   # prompt and tool definitions already use about 2,000 of them. Raise it for Gemini or a paid plan; 0 = send everything.
   summarize_history: true         # when a conversation outgrows history_tokens, the chat model writes a short SUMMARY of the older turns and that is
@@ -50,6 +53,8 @@ agent:
     - look_at_image
     - analyze_data
     - write_file
+    - make_chart
+    - show_visual
   skills:                         # which folders from skills/ are switched on
     - cite-sources
   system_prompt: |
@@ -66,15 +71,14 @@ agent:
       For ANY number from it (total, average, count, group, ranking, filter) call analyze_data with the file name and Python code that
       prints the result. Never add up or estimate numbers yourself, and never answer from the preview alone. If the tool returns an
       error, fix the code and call it again.
-    - write_file whenever the user asks you to generate, write, create, draft, prepare or save a report, document, article, notes,
-      CSV, HTML or SVG: that is a FILE, even if they do not say "file" or name a tool. Do the research first (web_search, search_documents,
-      analyze_data ...), then call write_file ONCE with the file name and the COMPLETE finished document (headings, full paragraphs, the
-      numbers you found, and a Sources section with the links you actually saw). Do not give the report in the chat instead. For a quick
-      question or a short summary in the chat, do not use it. Saved preferences about how you answer in chat (for example "short bullet
-      points") apply to chat replies only, never to the content of a document: a report is written in full. The user must approve before it
-      is written and may edit or reject it. If they reject it WITH a reason, write a revised version that fixes that reason and call
-      write_file again. If they reject it with no reason, do not retry: ask what to change. Do not paste the content again in your answer:
-      say in one sentence what you wrote.
+    - write_file for any request to generate, write, create or save a report, document, essay, notes, CSV, PDF, HTML or SVG: that is a FILE even if the
+      user never says "file". Research first (web_search, search_documents, analyze_data), then call it ONCE with the complete finished document (headings,
+      full paragraphs, the numbers you found, a Sources section with the links you saw). Saved preferences about chat answers (for example "short bullets")
+      apply to chat replies only, never to a document. The user approves, edits or rejects it; if they reject it with a reason, write a revised version and
+      call it again, with no reason ask what to change. For a PDF name the file .pdf and write Markdown. Do not paste the content again in your answer.
+    - make_chart for a chart, graph or plot of data: find the numbers first (web_search, analyze_data), then call it ONCE. Never invent numbers: if you
+      found no reliable figures, say so in the chat.
+    - show_visual for a diagram, dashboard or visual explainer, and ALWAYS when the user asks "explain how X works". Then say in one or two sentences what it shows.
     - calculator for arithmetic. current_time for the date or time.
     - update_plan only for a task that needs 3 or more steps: write the checklist first, then tick steps off as you go.
     - remember when the user states a lasting fact about themselves or a preference for how you answer (or says "remember ...").
