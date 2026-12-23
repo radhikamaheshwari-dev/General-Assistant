@@ -1,9 +1,9 @@
 # Everything you normally want to change lives in this one file.
 
 llm:
-  provider: groq                  # gemini | groq      (override without editing: LLM_PROVIDER=groq)
+  provider: groq
   groq_model: openai/gpt-oss-120b # model names change often; check the Groq console if one is rejected
-  gemini_model: gemini-3.5-flash-lite # check Google AI Studio if one is rejected
+  gemini_model: gemini-3.8-flash  # check Google AI Studio if one is rejected
   gemini_thinking: low            # minimal | low | medium | high. Lower = the answer starts sooner (see README). "" = model default
   temperature: 0.2                # (Gemini 3 models ignore this)
   max_retries: 6                  # rate-limit (429) errors are retried with a wait instead of failing
@@ -46,6 +46,16 @@ agent:
                                   # A server that does not fit is refused with a hint to switch on fewer of its tools. 0 = no limit (Gemini or a paid plan)
   mcp_connect_timeout_s: 60       # seconds to wait for an MCP server to start and answer (the first start of an npx / uvx program downloads it)
   mcp_call_timeout_s: 60          # seconds one MCP tool call may take
+  plan_min_steps: 8               # R14 ("Plan first" checkbox): the model writes a plan of at least this many steps ...
+  plan_max_steps: 12              # ... and at most this many. You may edit the plan to between 1 and 15 steps before it runs.
+  plan_parallel: 2                # R15: steps that do not need each other run at the same time, this many at most. Groq's free tier also limits tokens per MINUTE:
+                                  # if a plan stops with "rate limit", lower this to 1 and press Resume (nothing that is done is repeated).
+  plan_max_replans: 2             # R16: a step (or the final answer) that fails its check is rewritten and tried again at most this many times, then it counts as failed
+  plan_step_rounds: 4             # most tool rounds one step may use
+  plan_result_chars: 900          # most characters of an earlier step's result that a later step is shown (the final answer gets a share of about 7000 characters in all)
+  plan_ask_questions: true        # before it writes the plan, the planner asks you EVERY question whose answer would change the plan (dates, a city, a budget ...). false = it never asks and assumes instead
+  plan_max_questions: 8           # at most this many questions, the most important first
+  plan_inject_fault: false        # TEST ONLY (R16 proof): true = once per plan run, one number in a step result is changed on purpose; the checker should catch it
   tools:                          # which files from tools/ are switched on, by tool name
     - web_search
     - search_documents

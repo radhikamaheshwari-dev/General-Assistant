@@ -211,13 +211,19 @@ RESEARCH_ROUNDS = 2          # a document request may use other tools this many 
 
 
 def real_question(messages) -> int:
-    """Index of the person's latest real question (not a file/image/table note, the saved summary, or the citation retry). -1 if none."""
+    """Index of the person's latest real question (not a file/image/table note, the saved summary, the citation retry or the checker's fix request). -1 if none."""
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
-        if isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix") and m.id != SUMMARY_ID \
+        if isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix") and not m.additional_kwargs.get("plan_fix") and m.id != SUMMARY_ID \
                 and not any(m.additional_kwargs.get(k) for k in PINNED):
             return i
     return -1
+
+
+def asked(m) -> str:
+    """What the person asked in this message. A message made by a plan (R14) carries the person's own words apart from the results of the steps, which can
+    contain any word: only the person's words decide whether this is a request for a file or a picture."""
+    return m.additional_kwargs.get("plan_request") or text_of(m.content)
 
 
 def file_mode(messages, pattern) -> str:
@@ -226,7 +232,7 @@ def file_mode(messages, pattern) -> str:
        any        a document was asked for: the model must call a tool (research is fine), it cannot just answer in the chat
        write_file the research is done (or the user rejected a version with a reason, or the file name was invalid): the model must call write_file"""
     i = real_question(messages)
-    if pattern is None or i < 0 or not pattern.search(text_of(messages[i].content)):
+    if pattern is None or i < 0 or not pattern.search(asked(messages[i])):
         return "auto"
     turn = messages[i + 1:]
     writes = [m for m in turn if isinstance(m, ToolMessage) and m.name == "write_file"]
@@ -237,21 +243,21 @@ def file_mode(messages, pattern) -> str:
         if getattr(writes[-1], "status", "") == "error" or ("REJECTED" in last and "Their reason:" in last):
             return "write_file"            # a bad name, or "make it shorter": a corrected version must come, and the person is asked again
         return "auto"                      # written, or rejected with no reason (the model then asks what to change)
-    rounds = sum(1 for m in turn if isinstance(m, AIMessage) and m.tool_calls)
+    rounds = RESEARCH_ROUNDS if messages[i].additional_kwargs.get("plan_id") else sum(1 for m in turn if isinstance(m, AIMessage) and m.tool_calls)     # a plan already did the research
     return "any" if rounds < RESEARCH_ROUNDS else "write_file"
 
 
 def visual_mode(messages, pattern) -> str:
     """Like file_mode, for a request for a picture. auto = free; any = a tool must be called (research is fine); visual = make_chart or show_visual MUST be called."""
     i = real_question(messages)
-    if pattern is None or i < 0 or not pattern.search(text_of(messages[i].content)):
+    if pattern is None or i < 0 or not pattern.search(asked(messages[i])):
         return "auto"
     turn = messages[i + 1:]
     drawn = [m for m in turn if isinstance(m, ToolMessage) and m.name in DRAW_TOOLS]
     if drawn:
         failed = sum(1 for m in drawn if getattr(m, "status", "") == "error")
         return "visual" if getattr(drawn[-1], "status", "") == "error" and failed < 2 else "auto"       # two failures: stop forcing, the model explains in the chat
-    rounds = sum(1 for m in turn if isinstance(m, AIMessage) and m.tool_calls)
+    rounds = RESEARCH_ROUNDS if messages[i].additional_kwargs.get("plan_id") else sum(1 for m in turn if isinstance(m, AIMessage) and m.tool_calls)
     return "any" if rounds < RESEARCH_ROUNDS else "visual"
 
 
@@ -298,7 +304,7 @@ def build_graph(llm, tools, system_prompt: str, checkpointer=None, max_tokens: i
         mode, final = "auto", "write_file"
         if can_file:
             mode = file_mode(state["messages"], file_pattern)
-        if can_draw and not (can_file and file_pattern.search(text_of(state["messages"][max(real_question(state["messages"]), 0)].content))):
+        if can_draw and not (can_file and file_pattern.search(asked(state["messages"][max(real_question(state["messages"]), 0)]))):
             mode, final = visual_mode(state["messages"], visual_pattern), "visual"      # (a request for a document is dealt with first)
 
         def ask(use: str):
@@ -462,6 +468,7 @@ class Agent:
     summarizer = None                     # function(system, text) -> summary text, written by the chat model (None = just drop old turns)
 
     history_base = 0                      # history_tokens from config.yaml, before the cost of tools added while running is taken off
+    llm = None                            # the chat model itself (the planner, the plan's steps and the checker call it directly; set by build_agent)
 
     def __init__(self, graph, max_steps: int, tools=(), rebuild=None):
         self.graph, self.max_steps, self.base_tools, self.extra_tools, self._rebuild = graph, max_steps, list(tools), [], rebuild
@@ -480,12 +487,14 @@ class Agent:
         if self._rebuild:
             self.graph = self._rebuild(self.extra_tools)
 
-    def stream(self, thread_id: str, text: str, resume=None) -> Iterator[dict]:
+    def stream(self, thread_id: str, text: str, resume=None, extra=None, again=False) -> Iterator[dict]:
         """Send one user message; yield events as they happen:
            token {text} | tool_call {name,args} | tool_result {name,content,error} | log {text} | plan {steps} | error {message} | done
            | approval_request {calls} (the run is PAUSED, done has paused=true) | approval {...} | file_saved {name,size,url} | visual {id,title,kind,url}
            ('log' events are for the activity log in the page: where the time went, what was sent to the model)
-           resume=answers continues a paused run instead of starting a new message (see Agent.resume)"""
+           resume=answers continues a paused run instead of starting a new message (see Agent.resume)
+           extra={...} is saved with the new message (a plan marks the message that carries its results)
+           again=True carries on from the last saved checkpoint of a run that stopped half way (an error, or a crash) instead of sending a new message"""
         # One tool round = 2 graph steps (agent, tools), so this allows max_steps tool rounds.
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": 2 * self.max_steps}
         streamed = False                      # did the current model call already stream its text?
@@ -501,23 +510,24 @@ class Agent:
             return {"type": "log", "text": text}
 
         tool_names, answer, failed, kb_sources, paused = [], [], False, [], False
-        if resume is not None:                # continuing a run that was paused for approval: pick up the question and the tools used so far
-            graph_input = Command(resume=resume)
+        carrying_on = resume is not None or again
+        if carrying_on:                       # continuing a run that was paused for approval (or stopped half way): pick up the question and the tools used so far
+            graph_input = Command(resume=resume) if resume is not None else None      # None = carry on from the last checkpoint
             earlier = self.graph.get_state(config).values.get("messages", [])
             for m in reversed(earlier):
-                if isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix"):
-                    text = text_of(m.content)
+                if isinstance(m, HumanMessage) and not m.additional_kwargs.get("citation_fix") and not m.additional_kwargs.get("plan_fix"):
+                    text = m.additional_kwargs.get("plan_request") or text_of(m.content)
                     break
                 if isinstance(m, AIMessage):
                     tool_names = [c["name"] for c in m.tool_calls if c["name"] not in ("remember", "propose_lesson")] + tool_names
         else:
-            graph_input = {"messages": [HumanMessage(text)]}
-        if self.memory and resume is None:    # R13: what the model is told from long-term memory in this run
+            graph_input = {"messages": [HumanMessage(text, additional_kwargs=extra or {})]}
+        if self.memory and not carrying_on:   # R13: what the model is told from long-term memory in this run
             used = self.memory.used_in_prompt()
             yield {"type": "memory_read", "counts": self.memory.counts(), "items": [f"[{m['kind']}] {m['text']}" for m in used][:20]}
-        if self.history_tokens and self.summarizer and resume is None:
+        if self.history_tokens and self.summarizer and not carrying_on:
             yield from self.summarize_old_turns(thread_id, text, note)
-        if self.history_tokens and resume is None:               # tell the activity log when older messages are left out of what the model is sent
+        if self.history_tokens and not carrying_on:              # tell the activity log when older messages are left out of what the model is sent
             earlier = self.graph.get_state(config).values.get("messages", [])
             _, dropped, gone = fit_history(earlier + [HumanMessage(text)], self.history_tokens)
             if dropped:
@@ -768,6 +778,10 @@ class Agent:
                 out.append({"role": "file", "text": f"📎 {m.additional_kwargs['indexed_file']} (large file: searched when you ask, not sent in full)"})
             elif isinstance(m, HumanMessage) and m.additional_kwargs.get("file_name"):
                 out.append({"role": "file", "text": f"📎 {m.additional_kwargs['file_name']} (sent to the model as it is)"})
+            elif isinstance(m, HumanMessage) and m.additional_kwargs.get("plan_request"):      # the message a plan made: the page shows the person's own words and the plan
+                out.append({"role": "user", "text": m.additional_kwargs["plan_request"], "plan_id": m.additional_kwargs.get("plan_id")})
+            elif isinstance(m, HumanMessage) and m.additional_kwargs.get("plan_fix"):
+                out.append({"role": "file", "text": "🔎 The checker found a problem with the answer and asked for a corrected one: " + m.additional_kwargs["plan_fix"]})
             elif isinstance(m, HumanMessage):
                 out.append({"role": "user", "text": text_of(m.content)})
             elif isinstance(m, AIMessage):
@@ -814,6 +828,7 @@ def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SK
                            re.compile(settings.agent.visual_request or VISUAL_REQUEST, re.I) if settings.agent.force_visual else None)
 
     agent = Agent(rebuild([]), settings.agent.max_steps, tools, rebuild)
+    agent.llm = llm
     agent.max_tokens, agent.memory = settings.agent.max_tokens, mem
     agent.history_base = agent.history_tokens = settings.agent.history_tokens
     if settings.agent.summarize_history:             # the chat model also writes the summary of the older part of a long conversation

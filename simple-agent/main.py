@@ -21,6 +21,12 @@
   DELETE /api/mcp/{name}             remove an MCP server (its tools disappear from the next message)
   POST /api/mcp/{name}/refresh       reconnect and copy the server's tool list again
   POST /api/tools/{name}/test        call a registered tool once yourself, to check it works
+  POST /api/threads/{id}/plan        R14: the model writes a plan of 8-12 steps for a request (a draft: nothing runs yet). It may first answer 200 with up to 3 questions;
+                                     send the request again with "answers" (a list, [] = skip) to get the plan
+  GET  /api/threads/{id}/plans       the plans of a conversation
+  PUT  /api/threads/{id}/plans/{pid} edit a draft plan (titles, instructions, which steps depend on which, tools, add / delete steps)
+  POST /api/threads/{id}/plans/{pid}/run   R15 + R16: run the plan (or resume an interrupted one); the events stream back
+  DELETE /api/threads/{id}/plans/{pid}     discard a plan
   GET  /api/kb                       the knowledge bases, their documents and chunk counts
   POST /api/kb                       create a knowledge base  {"name": "..."}
   POST /api/kb/{name}/documents      load a PDF / text / markdown file into it (sectioned, embedded with Ollama, stored in Qdrant)
@@ -43,7 +49,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -55,6 +61,8 @@ from agent.documents import ALLOWED, IMAGES, DocumentStore, sniff_image
 from agent.graph import build_agent
 from agent.http_tools import CustomTools, public
 from agent.mcp_servers import McpServers
+from agent.planner import PlanStore, Planning, clean_answers, with_answers
+from agent.planner import public as public_plan
 from agent.knowledge import KnowledgeBase
 from agent.models import make_embeddings
 from agent.registry import SKILLS_DIR, TOOLS_DIR
@@ -100,6 +108,15 @@ class McpIn(BaseModel):
     headers: dict[str, str] = {}          # http: for example {"Authorization": "Bearer ${MY_KEY}"}
     approval: str = "auto"                # auto: ask before every tool that is not read-only | always | never
     tools: list[str] = []                 # switch on only these tools of the server (empty = all)
+
+
+class PlanIn(BaseModel):
+    message: str
+    answers: list[dict] | None = None      # None: the first call, the planner may ask questions first. A list ([] = "skip, you choose"): the answers, write the plan now
+
+
+class PlanEdit(BaseModel):
+    steps: list[dict]
 
 
 class KbIn(BaseModel):
@@ -162,6 +179,7 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
     mcp = McpServers(settings.db_path, settings.agent.mcp_commands, settings.agent.mcp_token_budget,
                      settings.agent.mcp_connect_timeout_s, settings.agent.mcp_call_timeout_s)
     runlog = RunLog(settings.db_path)
+    planning = Planning(agent, PlanStore(settings.db_path), settings.agent)       # R14-R16 (plans that were running when the app stopped become 'interrupted')
 
     def registered_tools():
         """Every tool added while running: HTTP APIs (R3) and MCP servers (R4)."""
@@ -175,6 +193,7 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
 
     app = FastAPI(title="Simple LangGraph agent", lifespan=lifespan)
     app.state.mcp = mcp
+    app.state.planning = planning
     app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
     def need_thread(thread_id: str):
@@ -288,6 +307,8 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
         threads.ensure(thread_id)
         if agent.pending(thread_id):
             raise HTTPException(409, "An action is waiting for your approval in this conversation. Approve, edit or reject it first.")
+        if planning.busy(thread_id):
+            raise HTTPException(409, "A plan is running in this conversation. Wait for it to finish.")
         threads.title_from_first_message(thread_id, body.message)
 
         rec = Recorder(runlog, thread_id, "message", body.message)
@@ -299,6 +320,98 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
                     yield sse(rec.stamp(event))                   # numbered, timed, and kept for the timeline / replay
             finally:
                 rec.close()                                       # saved even if the browser went away mid-answer
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    # ---- plans (R14 write and edit, R15 run and resume, R16 check) ----------------------------------------------
+    def plan_of(thread_id: str, plan_id: str) -> dict:
+        plan = planning.store.get(plan_id)
+        if not plan or plan["thread_id"] != thread_id:
+            raise HTTPException(404, "No such plan in this conversation")
+        return plan
+
+    def record(thread_id: str, title: str, *events) -> str:
+        """Something that is not streamed (a plan was written or edited) is still a run in the run log, so the timeline shows it."""
+        rec = Recorder(runlog, thread_id, "plan", title)
+        for event in ({"type": "run_start", "run_id": rec.run_id, "message": title}, *events, {"type": "done"}):
+            rec.stamp(event)
+        rec.close()
+        return rec.run_id
+
+    @app.post("/api/threads/{thread_id}/plan", status_code=201)
+    def write_plan(thread_id: str, body: PlanIn):
+        threads.ensure(thread_id)
+        if agent.pending(thread_id):
+            raise HTTPException(409, "An action is waiting for your approval in this conversation. Approve, edit or reject it first.")
+        message, asked = body.message.strip(), []
+        try:
+            if body.answers is None:                                 # the first call: does the planner need something from the user before it plans?
+                questions = planning.clarify(thread_id, message)
+                if questions:
+                    run_id = record(thread_id, "Questions before the plan: " + message[:50], {"type": "plan_questions", "request": message, "questions": questions})
+                    return JSONResponse({"questions": questions, "run_id": run_id}, status_code=200)
+            else:
+                asked = clean_answers(body.answers, max(1, planning.cfg.plan_max_questions))
+            plan = planning.make(thread_id, with_answers(message, asked))
+        except ValueError as e:
+            raise HTTPException(409 if "is running" in str(e) else 400, str(e))
+        except Exception as e:                                   # the model could not be reached (rate limit, network ...)
+            raise HTTPException(502, f"{type(e).__name__}: {str(e)[:300]}")
+        threads.title_from_first_message(thread_id, message)
+        extra = [{"type": "plan_answers", "answers": [{"question": q, "answer": a} for q, a in asked]}] if asked else []
+        run_id = record(thread_id, "Plan: " + message[:60], *extra, {"type": "plan_created", "plan_id": plan["id"], "request": plan["request"], "steps": [{"id": s["id"], "title": s["title"], "depends_on": s["depends_on"], "tools": s["tools"]} for s in plan["steps"]]})
+        return {**public_plan(plan), "run_id": run_id}
+
+    @app.get("/api/threads/{thread_id}/plans")
+    def list_plans(thread_id: str):
+        need_thread(thread_id)
+        return [public_plan(p) for p in planning.store.for_thread(thread_id)]
+
+    @app.get("/api/threads/{thread_id}/plans/{plan_id}")
+    def get_plan(thread_id: str, plan_id: str):
+        return public_plan(plan_of(thread_id, plan_id))
+
+    @app.put("/api/threads/{thread_id}/plans/{plan_id}")
+    def edit_plan(thread_id: str, plan_id: str, body: PlanEdit):
+        plan = plan_of(thread_id, plan_id)
+        if plan["status"] != "draft" or plan_id in planning.active:
+            raise HTTPException(409, "Only a plan that has not started can be edited")
+        try:
+            plan = planning.edit(plan_id, body.steps)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        record(thread_id, "Plan edited by you", {"type": "plan_edited", "plan_id": plan_id, "steps": [{"id": s["id"], "title": s["title"], "depends_on": s["depends_on"], "tools": s["tools"]} for s in plan["steps"]]})
+        return public_plan(plan)
+
+    @app.delete("/api/threads/{thread_id}/plans/{plan_id}")
+    def discard_plan(thread_id: str, plan_id: str):
+        plan_of(thread_id, plan_id)
+        if plan_id in planning.active:
+            raise HTTPException(409, "This plan is running")
+        planning.store.delete(plan_id)
+        return {"deleted": plan_id}
+
+    @app.post("/api/threads/{thread_id}/plans/{plan_id}/run")
+    def run_plan(thread_id: str, plan_id: str):
+        plan_of(thread_id, plan_id)
+        if agent.pending(thread_id):
+            raise HTTPException(409, "An action is waiting for your approval in this conversation. Approve, edit or reject it first.")
+        try:
+            plan = planning.start(plan_id)
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        title = ("Resume: " if plan["status"] == "interrupted" else "Plan: ") + plan["request"][:60]
+        rec = Recorder(runlog, thread_id, "plan", title)
+
+        def events():
+            try:
+                yield sse(rec.stamp({"type": "run_start", "run_id": rec.run_id, "message": title}))
+                for event in planning.run(plan):
+                    yield sse(rec.stamp(event))                   # numbered, timed and kept for the timeline / replay, like every run
+            finally:
+                planning.active.discard(plan_id)                  # (also when the page went away before the first event)
+                rec.close()
 
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

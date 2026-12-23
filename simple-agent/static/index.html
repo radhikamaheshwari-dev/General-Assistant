@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Simple LangGraph agent</title>
+<title>Aria · AI assistant</title>
 <style>
   * { box-sizing: border-box; }
   body { margin: 0; height: 100vh; display: flex; font: 15px/1.5 system-ui, sans-serif; color: #1f2430; background: #f6f7f9; }
@@ -58,7 +58,7 @@
   label.attach:hover { background: #f0f2f6; }
   #logbox { background: #fff; border-top: 1px solid #e3e5ea; padding: 6px 20px; font-size: 12px; color: #5b6272; }
   #logbox summary { cursor: pointer; font-weight: 600; }
-  #log { max-height: 150px; overflow-y: auto; margin-top: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #2f3646; }
+  #log { max-height: min(150px, 18vh); overflow-y: auto; margin-top: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #2f3646; }
   #log div { padding: 1px 0; white-space: pre-wrap; word-wrap: break-word; }
   #log .proof { color: #2b8a3e; font-weight: 600; }
   #log .bad { color: #c92a2a; }
@@ -100,15 +100,15 @@
   #kb-msg.error { color: #c92a2a; }
   #tool-msg { margin-top: 8px; font-size: 13px; } #tool-msg.error { color: #c92a2a; } #tool-msg.ok { color: #1e7a34; }
   .hint { font-size: 12px; color: #7a8091; margin: 4px 0 0; }
-  #panels { display: flex; gap: 0; border-top: 1px solid #e3e5ea; background: #fff; }
-  #panels details { flex: 1; min-width: 0; padding: 6px 20px; font-size: 12px; color: #5b6272; border-top: 0 !important; }
+  #panels { display: flex; gap: 0; border-top: 1px solid #e3e5ea; background: #fff; max-height: 28vh; }                 /* the bottom area never takes more than under a third of the screen */
+  #panels details { flex: 1; min-width: 0; overflow-y: auto; padding: 6px 20px; font-size: 12px; color: #5b6272; border-top: 0 !important; }
   #panels details + details { border-left: 1px solid #e3e5ea; }
   #tlbar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
   #tlbar select, #tlbar button { font: inherit; font-size: 12px; padding: 2px 6px; border: 1px solid #c9ccd4; border-radius: 6px; background: #fff; cursor: pointer; }
   #tlmatch { color: #2b8a3e; font-weight: 600; } #tlmatch.bad { color: #c92a2a; }
-  #plan { margin: 6px 0 0; padding: 6px 10px; background: #f3f6ff; border-radius: 8px; color: #2f3646; } #plan:empty { display: none; }
+  #plan { margin: 6px 0 0; padding: 6px 10px; max-height: 84px; overflow-y: auto; background: #f3f6ff; border-radius: 8px; color: #2f3646; } #plan:empty { display: none; }
   #plan div { padding: 1px 0; } #plan .done { color: #2b8a3e; } #plan .doing { font-weight: 600; color: #3b5bdb; }
-  #tl { max-height: 150px; overflow-y: auto; margin-top: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #2f3646; }
+  #tl { max-height: min(150px, 18vh); min-height: 60px; overflow-y: auto; margin-top: 6px; font: 12px/1.5 ui-monospace, Menlo, monospace; color: #2f3646; }
   #tl .tl { padding: 1px 0; white-space: pre-wrap; word-wrap: break-word; } #tl .tl .tm { color: #868e9c; display: inline-block; min-width: 52px; }
   #tl .tl.error { color: #c92a2a; } #tl .tl.mem { color: #7048e8; } #tl .tl.plan { color: #3b5bdb; }
   #open-memory, #open-kb { margin: 0 12px 12px; padding: 9px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; }
@@ -122,16 +122,97 @@
   .mem-item { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
   .mem-item input { flex: 1; } .mem-item.pending input { background: #fff9db; }
   .empty { margin: 80px auto; text-align: center; color: #7a8091; }
+  .planlbl { align-self: center; font-size: 13px; color: #3d4352; white-space: nowrap; cursor: pointer; }
+  .plancard { max-width: 760px; margin: 0 auto 14px; border: 1px solid #c5d0f5; background: #f7f9ff; border-radius: 10px; padding: 10px 12px; font-size: 13px; }
+  .plancard .phead { font-weight: 600; margin-bottom: 6px; white-space: pre-wrap; } .plancard .pnote { color: #5b6272; font-weight: 400; }
+  .prow { border-top: 1px solid #e3e8fb; padding: 6px 0; } .prow:first-of-type { border-top: 0; }
+  .prow .picon { display: inline-block; width: 20px; } .prow .pnum { color: #868e9c; margin-right: 4px; }
+  .prow.doing { color: #3b5bdb; font-weight: 600; } .prow.done .picon { color: #2b8a3e; } .prow.failed { color: #c92a2a; } .prow.skipped { color: #868e9c; }
+  .prow .p-title { width: calc(100% - 84px); font: inherit; padding: 3px 6px; border: 1px solid #c9ccd4; border-radius: 6px; }
+  .prow .p-instr { display: block; width: 100%; margin: 4px 0 0 20px; max-width: calc(100% - 20px); font: inherit; font-size: 12.5px; padding: 3px 6px; border: 1px solid #c9ccd4; border-radius: 6px; }
+  .prow .pmeta { margin: 3px 0 0 20px; font-size: 12px; color: #5b6272; font-weight: 400; } .prow .pmeta input { font: inherit; font-size: 12px; padding: 1px 4px; border: 1px solid #c9ccd4; border-radius: 4px; }
+  .prow .pdel { border: 0; background: none; color: #c92a2a; cursor: pointer; font-size: 14px; }
+  .prow .pverdict { margin: 2px 0 0 20px; font-size: 12px; font-weight: 400; } .prow .pverdict.bad { color: #c92a2a; } .prow .pverdict.ok { color: #2b8a3e; }
+  .prow .pres { margin: 2px 0 0 20px; font-size: 12px; font-weight: 400; color: #2f3646; } .prow .pres div { white-space: pre-wrap; padding: 3px 0; }
+  .prow .pcalls { margin: 2px 0 0 20px; font: 11.5px/1.4 ui-monospace, Menlo, monospace; font-weight: 400; color: #5b6272; white-space: pre-wrap; word-break: break-word; }
+  .plancard .pbtns { display: flex; gap: 8px; margin-top: 8px; align-items: center; flex-wrap: wrap; }
+  .plancard .pbtns button { font: inherit; padding: 5px 12px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; }
+  .plancard .pbtns button.run { background: #3b5bdb; color: #fff; border-color: #3b5bdb; } .plancard .pbtns button:disabled { opacity: .5; cursor: wait; }
+  .plancard .perr { color: #c92a2a; }
+  .qrow { margin: 8px 0; } .qrow div { margin-bottom: 3px; } .qrow input { width: 100%; font: inherit; padding: 5px 8px; border: 1px solid #c9ccd4; border-radius: 6px; }
+
+  /* ===== Aria look: colours, sidebar, bubbles, welcome screen. Only appearance; every id and class the script uses is unchanged. ===== */
+  :root { --brand1: #5b5bf0; --brand2: #8b5cf6; --brand3: #ec4899; --ink: #1b1f3b; --soft: #6b7194; --line: #e4e6f5; --grad: linear-gradient(135deg, var(--brand1), var(--brand2) 60%, var(--brand3)); }
+  body { font: 15px/1.55 "Inter", "Segoe UI", system-ui, sans-serif; color: var(--ink); background: radial-gradient(1100px 500px at 85% -10%, #e9e5ff 0%, transparent 60%), radial-gradient(900px 500px at -10% 110%, #ffe6f3 0%, transparent 55%), #f6f6fd; }
+  aside { width: 262px; background: linear-gradient(185deg, #1b1a4b 0%, #2c2679 55%, #4a1d8f 100%); border-right: 0; color: #e8e8ff; box-shadow: 4px 0 24px rgba(40, 30, 120, .18); }
+  aside h1 { display: flex; align-items: center; gap: 10px; padding: 20px 18px 16px; border-bottom: 1px solid rgba(255,255,255,.1); font-size: 22px; letter-spacing: .3px; color: #fff; }
+  aside h1 .logo { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 12px; background: var(--grad); font-size: 20px; box-shadow: 0 4px 14px rgba(236, 72, 153, .45); }
+  aside h1 small { display: block; font-size: 11px; font-weight: 500; letter-spacing: 1.4px; text-transform: uppercase; color: #b9b7ff; margin-top: 1px; }
+  #new { margin: 16px 14px 10px; padding: 11px; border: 0; border-radius: 12px; background: var(--grad); color: #fff; font-weight: 600; box-shadow: 0 6px 18px rgba(139, 92, 246, .45); transition: transform .12s, box-shadow .12s; }
+  #new:hover { background: var(--grad); transform: translateY(-1px); box-shadow: 0 8px 22px rgba(139, 92, 246, .6); }
+  #open-tools, #open-mcp, #open-memory, #open-kb { margin: 0 14px 8px; padding: 9px 12px; border: 1px solid rgba(255,255,255,.14); border-radius: 10px; background: rgba(255,255,255,.07); color: #e8e8ff; text-align: left; transition: background .12s; }
+  #open-tools:hover, #open-mcp:hover, #open-memory:hover, #open-kb:hover { background: rgba(255,255,255,.17); }
+  #threads { margin-top: 8px; padding: 0 8px 10px; }
+  .thread { margin-bottom: 2px; padding: 9px 12px; border-radius: 10px; border-left: 0; color: #cfcfff; font-size: 14px; }
+  .thread:hover { background: rgba(255,255,255,.1); }
+  .thread.active { background: rgba(255,255,255,.18); color: #fff; box-shadow: inset 3px 0 0 #f0abfc; }
+  header { display: flex; align-items: center; gap: 12px; padding: 12px 24px; background: rgba(255,255,255,.75); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); color: var(--soft); }
+  header::before { content: "●"; color: #22c55e; font-size: 10px; filter: drop-shadow(0 0 4px #22c55e); }
+  #info { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #files { margin: 0; }
+  #messages { padding: 26px 24px; }
+  .msg { padding: 12px 16px; border-radius: 18px; animation: rise .25s ease-out; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+  .user { background: var(--grad); color: #fff; border-bottom-right-radius: 6px; box-shadow: 0 6px 18px rgba(139, 92, 246, .3); }
+  .assistant { position: relative; padding-left: 58px; background: #fff; border: 1px solid var(--line); border-bottom-left-radius: 6px; box-shadow: 0 4px 16px rgba(60, 50, 150, .07); }
+  .assistant::before { content: "✦"; position: absolute; left: 14px; top: 11px; width: 32px; height: 32px; display: grid; place-items: center; border-radius: 10px; background: var(--grad); color: #fff; font-size: 16px; }
+  .step { border-radius: 8px; border-left-color: var(--brand2); background: #f0efff; color: #3a3d6b; }
+  .notice { color: var(--soft); }
+  .plancard { border: 1px solid #d9d6ff; border-left: 4px solid var(--brand2); background: linear-gradient(180deg, #faf9ff, #f4f3ff); border-radius: 14px; box-shadow: 0 4px 16px rgba(60, 50, 150, .07); }
+  .visualcard { border: 1px solid #ddd9ff; border-left: 4px solid var(--brand3); background: #faf8ff; border-radius: 14px; }
+  .approval { border-radius: 14px; box-shadow: 0 4px 16px rgba(224, 168, 0, .18); }
+  .prow.doing { color: var(--brand1); }
+  .plancard .pbtns button.run, dialog button.primary { background: var(--grad); border: 0; color: #fff; font-weight: 600; box-shadow: 0 3px 10px rgba(139, 92, 246, .35); }
+  .plancard .pbtns button, dialog button { border-radius: 10px; }
+  form { align-items: center; gap: 10px; padding: 14px 24px 10px; background: transparent; border-top: 0; }
+  form textarea { height: 50px; padding: 13px 16px; border: 1px solid var(--line); border-radius: 16px; background: #fff; box-shadow: 0 6px 22px rgba(60, 50, 150, .1); transition: border-color .12s, box-shadow .12s; }
+  form textarea:focus { outline: 0; border-color: var(--brand2); box-shadow: 0 0 0 4px rgba(139, 92, 246, .16), 0 6px 22px rgba(60, 50, 150, .1); }
+  button.send { height: 50px; padding: 0 26px; border-radius: 16px; background: var(--grad); font-weight: 600; box-shadow: 0 6px 18px rgba(139, 92, 246, .4); transition: transform .12s; }
+  button.send:hover:not(:disabled) { transform: translateY(-1px); }
+  button.send:disabled { background: #c4bff5; box-shadow: none; }
+  label.attach { height: 50px; border: 1px solid var(--line); border-radius: 16px; background: #fff; box-shadow: 0 6px 22px rgba(60, 50, 150, .1); }
+  label.attach:hover { background: #f4f3ff; }
+  .planlbl { padding: 0 14px; height: 50px; display: flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 16px; background: #fff; color: var(--ink); box-shadow: 0 6px 22px rgba(60, 50, 150, .1); }
+  .planlbl input { accent-color: var(--brand2); }
+  #panels, #logbox { background: rgba(255,255,255,.8); border-top: 1px solid var(--line); }
+  #vpanel { border-left: 1px solid var(--line); box-shadow: -6px 0 24px rgba(60, 50, 150, .08); }
+  dialog { border-radius: 20px; box-shadow: 0 24px 70px rgba(40, 30, 120, .35); }
+  dialog::backdrop { background: rgba(27, 26, 75, .55); backdrop-filter: blur(3px); }
+  .dlg-head { background: linear-gradient(90deg, #f3f1ff, #fff); border-bottom: 1px solid var(--line); }
+  .dlg-head h2 { background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .tool, .kb { border-radius: 14px; border-color: var(--line); }
+  /* Activity log and Timeline start closed: click the title to open one */
+  #panels summary { padding: 6px 0; color: var(--ink); user-select: none; }
+  #panels summary:hover { color: var(--brand1); }
+  #panels details:not([open]) summary::after { content: "  click to open"; font-weight: 400; font-size: 11px; color: var(--soft); }
+  /* Tools, MCP, Knowledge and Memory: bubbles under the chat box */
+  #chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; padding: 0 24px 14px; }
+  #chips button { margin: 0; padding: 7px 16px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink); font: inherit; font-size: 13px; text-align: center; cursor: pointer; box-shadow: 0 3px 10px rgba(60, 50, 150, .08); transition: transform .12s, border-color .12s, background .12s; }
+  #chips button:hover { background: #f4f3ff; border-color: var(--brand2); transform: translateY(-1px); }
+  /* welcome screen */
+  .empty { margin: 7vh auto 0; max-width: 680px; color: var(--soft); }
+  .empty .hero { display: grid; place-items: center; width: 76px; height: 76px; margin: 0 auto 18px; border-radius: 24px; background: var(--grad); color: #fff; font-size: 38px; box-shadow: 0 14px 36px rgba(139, 92, 246, .45); }
+  .empty h2 { margin: 0 0 6px; font-size: 32px; letter-spacing: .2px; background: var(--grad); -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .empty p { margin: 0 auto 22px; max-width: 480px; }
+  .empty .chips { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; }
+  .empty .chip { padding: 10px 16px; border: 1px solid var(--line); border-radius: 999px; background: #fff; color: var(--ink); font: inherit; font-size: 14px; cursor: pointer; box-shadow: 0 4px 14px rgba(60, 50, 150, .08); transition: transform .12s, border-color .12s; }
+  .empty .chip:hover { transform: translateY(-2px); border-color: var(--brand2); }
 </style>
 </head>
 <body>
 <aside>
-  <h1>Simple LangGraph agent</h1>
+  <h1><span class="logo">✦</span><span>Aria<small>AI assistant</small></span></h1>
   <button id="new">+ New conversation</button>
-  <button id="open-tools">🔧 Tools</button>
-  <button id="open-mcp">🔌 MCP servers</button>
-  <button id="open-memory">🧠 Memory</button>
-  <button id="open-kb">📚 Knowledge</button>
   <div id="threads"></div>
 </aside>
 <main>
@@ -141,11 +222,11 @@
   </header>
   <div id="messages"></div>
   <div id="panels">
-  <details id="logbox" open>
+  <details id="logbox">
     <summary>Activity log <span id="logcount"></span></summary>
     <div id="log"></div>
   </details>
-  <details id="timebox" open>
+  <details id="timebox">
     <summary>Timeline <span id="tlcount"></span></summary>
     <div id="tlbar">
       <select id="runpick" title="Every message and upload of this conversation is a saved run"></select>
@@ -162,9 +243,16 @@
     <label class="attach" title="Upload a PDF, text file or image into this conversation">📎
       <input id="file" type="file" accept=".pdf,.txt,.md,.png,.jpg,.jpeg,.webp,.csv,.xlsx" hidden>
     </label>
-    <textarea id="input" placeholder="Ask anything. Upload a PDF, text file or image with 📎 to ask about it. (Enter = send, Shift+Enter = new line)"></textarea>
+    <textarea id="input" placeholder="Ask anything, or attach a file with 📎   (Enter = send, Shift+Enter = new line)"></textarea>
+    <label class="planlbl" title="The model first writes a plan of 8-12 steps. You can edit it, then it runs the steps and checks each one."><input type="checkbox" id="planfirst"> Plan first</label>
     <button class="send" id="send">Send</button>
   </form>
+  <div id="chips">
+    <button id="open-tools" type="button" title="The tools the model can use, and register your own">🔧 Tools</button>
+    <button id="open-mcp" type="button" title="Connect MCP servers">🔌 MCP servers</button>
+    <button id="open-kb" type="button" title="Documents shared by every conversation">📚 Knowledge</button>
+    <button id="open-memory" type="button" title="What the assistant remembers">🧠 Memory</button>
+  </div>
 </main>
 <section id="vpanel" hidden>
   <div id="vhead">
@@ -425,8 +513,20 @@ function describe(ev) {                                  // -> [css class, label
     }
     case "memory_write": return ["mem", "🧠 memory " + ev.action, `${ev.kind} #${ev.id}: ${ev.text}`];
     case "log": return ["", "·", ev.text];
-    case "tool_call": return ["", "🔧 tool call", `${ev.name}(${pretty(ev.args)})`];
-    case "tool_result": return [ev.error ? "error" : "", ev.error ? "⚠ tool error" : "↳ tool result", `${ev.name}: ${String(ev.content).slice(0, 160).replace(/\s+/g, " ")}`];
+    case "tool_call": return ["", "🔧 tool call" + (ev.step != null ? ` (step ${ev.step})` : ""), `${ev.name}(${pretty(ev.args)})`];
+    case "tool_result": return [ev.error ? "error" : "", (ev.error ? "⚠ tool error" : "↳ tool result") + (ev.step != null ? ` (step ${ev.step})` : ""), `${ev.name}: ${String(ev.content).slice(0, 160).replace(/\s+/g, " ")}`];
+    case "plan_questions": return ["plan", "❓ questions before the plan", (ev.questions || []).join("  |  ")];
+    case "plan_answers": return ["plan", "💬 your answers", (ev.answers || []).map(a => `${a.question} -> ${a.answer}`).join("  |  ")];
+    case "plan_created": return ["plan", "📋 plan written", `${(ev.steps || []).length} steps for: ${ev.request || ""}`];
+    case "plan_edited": return ["plan", "✏ plan edited", `${(ev.steps || []).length} steps`];
+    case "plan_run": return ["plan", ev.resumed ? "↻ plan resumed" : "▶ plan started", `up to ${ev.parallel} steps at the same time` + (ev.stage === "answer" ? "; only the final answer is left" : "")];
+    case "step_start": return ["plan", "▷ step " + ev.step, ev.title + (ev.attempt > 1 ? ` (try ${ev.attempt})` : "")];
+    case "step_done": return ["plan", "☑ step " + ev.step, String(ev.result || "").slice(0, 160).replace(/\s+/g, " ")];
+    case "step_failed": return ["error", "✖ step " + ev.step + " failed", ev.reason || ""];
+    case "step_skipped": return ["", "⤼ step " + ev.step + " skipped", `step ${ev.because} did not finish`];
+    case "verdict": return [ev.ok === false ? "error" : "plan", (ev.ok === false ? "✖ checker: " : ev.ok ? "✔ checker: " : "• checker: ") + (ev.scope === "final" ? "final answer" : "step " + ev.step), ev.reason || ""];
+    case "replan": return ["plan", "↻ step " + ev.step + " rewritten", `try ${ev.attempt} of ${ev.of}: ${ev.reason || ""}`];
+    case "plan_done": return ["plan", "📋 plan finished", `${ev.done} done, ${ev.failed} failed, ${ev.skipped} skipped, ${ev.replans} rewrites` + (ev.model_calls ? `; ${ev.model_calls} model requests in this run (plus the final answer's)` : "")];
     case "plan": return ["plan", "📋 plan", `${(ev.steps || []).filter(s => s.status === "done").length} of ${(ev.steps || []).length} steps done`];
     case "citation_check": return [ev.ok ? "" : "error", ev.ok ? "✔ citation check" : ev.retry ? "⚠ citation check failed" : "⚠ citation check",
                                    ev.ok ? "cited: " + ev.cited.join("; ") : (ev.invalid?.length ? "not in the search results: " + ev.invalid.join("; ") : "the answer cites no source") + (ev.retry ? " -> the model is asked to fix it" : "")];
@@ -446,7 +546,7 @@ function showPlan(steps) {
   for (const s of steps || []) {
     const row = document.createElement("div");
     row.className = s.status;
-    row.textContent = (s.status === "done" ? "☑ " : s.status === "doing" ? "◐ " : "☐ ") + s.text;
+    row.textContent = (ICON[s.status] || "☐") + " " + s.text;
     $("plan").appendChild(row);
   }
 }
@@ -488,11 +588,12 @@ function tlMatch(total) {                                // compare the rows wit
 }
 
 async function showRun(id) {
-  replayToken++;                                         // stops a replay in progress
+  const mine = ++replayToken;                            // stops a replay in progress
   tlClear();
   if (!id) return;
   $("export").href = `/api/runs/${id}/events`;
   const events = await api(`/api/runs/${id}/events`);
+  if (mine !== replayToken) return;                      // another run was picked while this one was loading: draw only the newest
   events.forEach(tlAdd);
   tlMatch(events.length);
 }
@@ -632,9 +733,11 @@ async function openThread(id) {
                     : isData(f.name) ? `${f.name}: a table. Not embedded: the model calculates on it with code in the sandbox.`
                     : `${f.name}: small file, sent to the model as it is.`, true);
   }
+  for (const k of Object.keys(planCards)) delete planCards[k];
+  const plans = await api(`/api/threads/${id}/plans`), shown = new Set();
   for (const m of await api(`/api/threads/${id}/messages`)) {
     if (m.role === "tool" && m.log) addLog(m.log, true);
-    if (m.role === "user") add("msg user", m.text);
+    if (m.role === "user") { add("msg user", m.text); const p = plans.find(x => x.id === m.plan_id); if (p) { addPlanCard(p); shown.add(p.id); } }
     else if (m.role === "image") addImage(m.text, m.url, m.description);
     else if (m.role === "data") addData(m.text, m.profile);
     else if (m.role === "summary") addData(m.text, m.summary, "The summary (it replaces the older messages in what the model is sent)");
@@ -645,15 +748,22 @@ async function openThread(id) {
     } else if (m.role === "tool") { addResult(m.name, m.text, m.error); if (m.file) addFile(m.file); if (m.visual) addVisual(m.visual, false); }
     else if (m.role === "approval") addApprovalCard(m.calls);
   }
+  for (const p of plans) if (!shown.has(p.id) && p.status !== "done") addPlanCard(p);              // a draft, or a plan that was stopped before its answer
   if (!$("messages").children.length) showEmpty();
   await Promise.all([refreshThreads(), refreshFiles(), loadRuns()]);
 }
 
+const APP_NAME = "Aria";                                  // the assistant's name on the welcome screen (the sidebar and the tab title are in the HTML above)
+const IDEAS = ["What is in the news today?", "Summarise a PDF I upload", "Plan a 3-day trip to Australia", "Compare Python and Go for a web backend"];
+
 function showEmpty() {
-  const el = document.createElement("div");
-  el.className = "empty";
-  el.textContent = "Ask a question, search the internet, or upload a PDF/text file and ask about it.";
-  $("messages").appendChild(el);
+  const box = document.createElement("div");
+  box.className = "empty";
+  const chips = el("div", { className: "chips" });
+  box.append(el("div", { className: "hero", textContent: "✦" }), el("h2", { textContent: `Hi, I'm ${APP_NAME}` }),
+            el("p", { textContent: "Ask me anything, search the web, or upload a PDF, text file or picture and ask about it. Tick Plan first for bigger jobs." }), chips);
+  for (const idea of IDEAS) chips.append(el("button", { type: "button", className: "chip", textContent: idea, onclick: () => { $("input").value = idea; $("input").focus(); } }));
+  $("messages").appendChild(box);
 }
 
 async function newThread() {
@@ -669,6 +779,157 @@ async function send(text) {
   add("msg user", text);
   addLog("Message sent. Waiting for the model …");
   await runStream(`/api/threads/${threadId}/chat`, { message: text });
+}
+
+// ---- plans: write, edit, run, resume (R14-R16) --------------------------------------------------------------
+const ICON = { todo: "☐", doing: "◐", done: "☑", failed: "✖", skipped: "⤼" };
+const planCards = {};                                    // plan id -> its card on the page
+let runningCard = null;                                  // the card of the plan that is running now (events are drawn into it)
+const JSON_HEADERS = { "Content-Type": "application/json" };
+
+async function sendPlan(text) {                          // "Plan first": the model writes the plan, nothing runs yet
+  if (!threadId) { const t = await api("/api/threads", { method: "POST" }); threadId = t.id; await refreshThreads(); }
+  document.querySelector(".empty")?.remove();
+  await requestPlan(text);
+}
+
+async function requestPlan(text, answers, card) {        // 1st call: the planner may answer with questions. 2nd call (answers; [] = skip): the plan
+  addLog(answers === undefined ? "Thinking about your request … (the planner may ask a few questions first; then it drafts 8-12 steps; nothing runs until you press Run plan)" : "Writing the plan …");
+  setBusy(true);
+  try {
+    const body = { message: text };
+    if (answers !== undefined) body.answers = answers;
+    const r = await api(`/api/threads/${threadId}/plan`, { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(body) });
+    card?.remove();
+    if (r.questions) { addQuestionsCard(text, r.questions); addLog(`The planner has ${r.questions.length} question(s) before it writes the plan.`); }
+    else { addPlanCard(r); addLog(`Plan written: ${r.steps.length} steps. Edit it if you like, then press Run plan.`); }
+    loadRuns(r.run_id).catch(() => {});
+  } catch (e) {
+    add("notice error", "⚠ " + e.message);
+    if (!card) $("input").value = text;                  // give the question back so nothing is lost (a questions card stays, so you can try again)
+  } finally { setBusy(false); refreshThreads(); }
+}
+
+function addQuestionsCard(text, questions) {             // the planner needs something from the user before it can plan
+  const card = el("div", { className: "plancard" });
+  card.append(el("div", { className: "phead" }, `❓ Before I write the plan for: ${text}`),
+              el("div", { className: "pnote", textContent: "Answer what you like. Anything you leave empty, I choose myself and write into the plan, where you can still change it." }));
+  const fields = questions.map(q => {
+    const input = el("input", { type: "text", className: "qinput", placeholder: "your answer (or leave empty)", maxLength: 300 });
+    input.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); go(); } };
+    card.append(el("div", { className: "qrow" }, el("div", { textContent: q }), input));
+    return [q, input];
+  });
+  const go = () => { if (!busy) requestPlan(text, fields.map(([question, input]) => ({ question, answer: input.value.trim() })), card); };
+  card.append(el("div", { className: "pbtns" }, el("button", { type: "button", className: "run", textContent: "Write the plan", onclick: go }),
+                 el("button", { type: "button", textContent: "Skip: you choose", onclick: () => { if (!busy) requestPlan(text, [], card); } })));
+  $("messages").appendChild(card);
+  scrollDown();
+  fields[0]?.[1].focus();
+}
+
+function addPlanCard(plan) {                             // (re)draw one plan card: editable while it is a draft
+  const editable = plan.status === "draft";
+  const card = el("div", { className: "plancard" });
+  card.dataset.plan = plan.id;
+  const title = { draft: "draft: edit it, then run it", running: "running", interrupted: "stopped: press Resume to carry on", done: "finished" }[plan.status] || plan.status;
+  card.append(el("div", { className: "phead" }, `📋 Plan for: ${plan.request} `, el("span", { className: "pnote", textContent: `(${plan.steps.length} steps, ${title})` })));
+  if (plan.note) card.append(el("div", { className: "pnote", textContent: plan.note }));
+  for (const s of plan.steps) card.append(planRow(s, editable));
+  const buttons = el("div", { className: "pbtns" }), err = el("span", { className: "perr" });
+  if (editable) {
+    buttons.append(el("button", { type: "button", textContent: "+ Add step", onclick: () => card.insertBefore(planRow({ id: nextStepId(card), title: "", instruction: "", depends_on: [], tools: [], status: "todo" }, true), buttons) }),
+                   el("button", { type: "button", className: "run", textContent: "▶ Run plan", onclick: () => runPlan(plan, card) }),
+                   el("button", { type: "button", textContent: "Discard", onclick: () => discardPlan(plan) }));
+  } else if (plan.status === "interrupted") {
+    buttons.append(el("button", { type: "button", className: "run", textContent: "↻ Resume", onclick: () => runPlan(plan, card) }));
+  }
+  buttons.append(err);
+  card.append(buttons);
+  const old = planCards[plan.id];
+  if (old && old.isConnected) old.replaceWith(card); else { $("messages").appendChild(card); scrollDown(); }
+  planCards[plan.id] = card;
+  return card;
+}
+
+function nextStepId(card) { return Math.max(0, ...[...card.querySelectorAll(".prow")].map(r => Number(r.dataset.step))) + 1; }
+
+function planRow(s, editable) {
+  const row = el("div", { className: "prow " + s.status });
+  row.dataset.step = s.id;
+  const icon = el("span", { className: "picon", textContent: ICON[s.status] || "☐" });
+  if (editable) {
+    row.append(icon, el("span", { className: "pnum", textContent: s.id + "." }), el("input", { className: "p-title", value: s.title, maxLength: 80, placeholder: "Short title of the step" }),
+               el("button", { type: "button", className: "pdel", title: "Delete this step", textContent: "✕", onclick: () => row.remove() }),
+               el("textarea", { className: "p-instr", rows: 2, value: s.instruction, placeholder: "What this step must do" }),
+               el("div", { className: "pmeta" }, "needs steps: ", el("input", { className: "p-deps", value: s.depends_on.join(", "), size: 8, placeholder: "e.g. 1, 2" }),
+                  "  tools: ", el("input", { className: "p-tools", value: s.tools.join(", "), size: 28, placeholder: "e.g. web_search, calculator" })));
+    return row;
+  }
+  row.append(icon, el("b", { textContent: `${s.id}. ${s.title}` }));
+  row.append(el("div", { className: "pmeta", textContent: (s.depends_on.length ? "needs steps " + s.depends_on.join(", ") : "needs nothing") + (s.tools.length ? " · tools: " + s.tools.join(", ") : " · no tools") }),
+             el("div", { className: "pverdict" }), el("div", { className: "pcalls" }));
+  for (const c of s.calls || []) row.querySelector(".pcalls").append(`🔧 ${c.tool}(${pretty(c.args)})\n${c.error ? "⚠" : "↳"} ${String(c.output).slice(0, 200).replace(/\s+/g, " ")}\n`);
+  if (s.verdict) setVerdict(row, s.verdict.ok, s.verdict.reason, s.replans);
+  if (s.result) setResult(row, s.result);
+  return row;
+}
+
+function setVerdict(row, ok, reason, replans) {
+  const v = row.querySelector(".pverdict");
+  if (!v) return;
+  v.className = "pverdict " + (ok === false ? "bad" : ok ? "ok" : "");
+  v.textContent = (ok === false ? "✖ checker: " : ok ? "✔ checked: " : "• not checked: ") + (reason || "") + (replans ? `  (rewritten ${replans}×)` : "");
+}
+function setResult(row, text) {
+  row.querySelector(".pres")?.remove();
+  row.append(el("details", { className: "pres" }, el("summary", { textContent: "Result" }), el("div", { textContent: text })));
+}
+function setStatus(row, status) { row.className = "prow " + status; const i = row.querySelector(".picon"); if (i) i.textContent = ICON[status] || "☐"; }
+
+function planEvent(ev) {                                 // live: draw one event of the running plan into its card
+  const card = runningCard;
+  if (!card) return;
+  const rowOf = (n) => card.querySelector(`.prow[data-step="${n}"]`);
+  if (ev.type === "plan") { (ev.steps || []).forEach((s, i) => { const r = rowOf(i + 1); if (r) setStatus(r, s.status); }); return; }
+  const row = rowOf(ev.step);
+  if (!row) return;
+  if (ev.type === "step_start") { setStatus(row, "doing"); const v = row.querySelector(".pverdict"); if (v) { v.className = "pverdict"; v.textContent = ev.attempt > 1 ? `working (try ${ev.attempt}) …` : "working …"; } }
+  else if (ev.type === "step_done") { setStatus(row, "done"); setResult(row, ev.result); }
+  else if (ev.type === "step_failed") { setStatus(row, "failed"); setVerdict(row, false, "failed: " + (ev.reason || "")); }
+  else if (ev.type === "step_skipped") { setStatus(row, "skipped"); setVerdict(row, null, `skipped, step ${ev.because} did not finish`); }
+  else if (ev.type === "verdict") setVerdict(row, ev.ok, ev.reason, ev.attempt > 1 ? ev.attempt - 1 : 0);
+  else if (ev.type === "replan") { const v = row.querySelector(".pverdict"); if (v) { v.className = "pverdict bad"; v.textContent = `✖ checker: ${ev.reason}  → step rewritten (${ev.attempt} of ${ev.of}), trying again …`; v.title = ev.instruction || ""; } }
+  else if (ev.type === "tool_call") row.querySelector(".pcalls")?.append(`🔧 ${ev.name}(${pretty(ev.args)})\n`);
+  else if (ev.type === "tool_result") row.querySelector(".pcalls")?.append(`${ev.error ? "⚠" : "↳"} ${String(ev.content).slice(0, 200).replace(/\s+/g, " ")}\n`);
+}
+
+function collectSteps(card) {                            // what the person sees in the draft -> what the server validates
+  const list = (text) => text.split(/[,\s]+/).filter(Boolean);
+  return [...card.querySelectorAll(".prow")].map(row => ({
+    id: Number(row.dataset.step), title: row.querySelector(".p-title").value.trim(), instruction: row.querySelector(".p-instr").value.trim(),
+    depends_on: list(row.querySelector(".p-deps").value).map(Number), tools: list(row.querySelector(".p-tools").value),
+  }));
+}
+
+async function runPlan(plan, card) {                     // Run plan (a draft: the edits are saved and checked first) or Resume (an interrupted plan)
+  if (busy) return;
+  const err = card.querySelector(".perr");
+  err.textContent = "";
+  try {
+    if (plan.status === "draft") plan = await api(`/api/threads/${threadId}/plans/${plan.id}`, { method: "PUT", headers: JSON_HEADERS, body: JSON.stringify({ steps: collectSteps(card) }) });
+  } catch (e) { err.textContent = "⚠ " + e.message; return; }
+  runningCard = addPlanCard({ ...plan, status: "running" });
+  try { await runStream(`/api/threads/${threadId}/plans/${plan.id}/run`, {}); }
+  finally {
+    runningCard = null;
+    try { addPlanCard(await api(`/api/threads/${threadId}/plans/${plan.id}`)); } catch (e) { /* the card stays as it was */ }
+  }
+}
+
+async function discardPlan(plan) {
+  try { await api(`/api/threads/${threadId}/plans/${plan.id}`, { method: "DELETE" }); planCards[plan.id]?.remove(); delete planCards[plan.id]; }
+  catch (e) { const err = planCards[plan.id]?.querySelector(".perr"); if (err) err.textContent = "⚠ " + e.message; }
 }
 
 async function runStream(url, payload) {         // a message, or the decision on an action that was waiting for approval: both stream events back
@@ -695,7 +956,9 @@ async function runStream(url, payload) {         // a message, or the decision o
         const ev = JSON.parse(line.slice(5));
         if (ev.type === "run_start") { replayToken++; tlClear(); $("runpick").value = ""; }          // the timeline follows the live run
         tlAdd(ev);
-        if (ev.type === "token") { bubble = bubble || add("msg assistant", ""); bubble.textContent += ev.text; scrollDown(); }
+        if (ev.step != null && ["tool_call", "tool_result", "step_start", "step_done", "step_failed", "step_skipped", "replan"].includes(ev.type) || ev.type === "verdict" && ev.scope === "step" || ev.type === "plan" && ev.plan_id) planEvent(ev);
+        else if (ev.type === "verdict") { bubble = null; add(ev.ok === false ? "cite-bad" : "cite-ok", (ev.ok === false ? "⚠ Checker: the final answer has a problem (" + ev.reason + "). The model is asked to correct it." : ev.ok ? "✔ Checker: the final answer matches the step results." : "• The final answer could not be checked (" + ev.reason + ")")); }
+        else if (ev.type === "token") { bubble = bubble || add("msg assistant", ""); bubble.textContent += ev.text; scrollDown(); }
         else if (ev.type === "tool_call") { bubble = null; addCall(ev.name, ev.args); }
         else if (ev.type === "tool_result") { bubble = null; addResult(ev.name, ev.content, ev.error); }
         else if (ev.type === "log") addLog(ev.text);
@@ -977,7 +1240,7 @@ $("form").onsubmit = (e) => {
   const text = $("input").value.trim();
   if (!text || busy) return;
   $("input").value = "";
-  send(text);
+  if ($("planfirst").checked) sendPlan(text); else send(text);
 };
 $("input").onkeydown = (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("form").requestSubmit(); } };
 $("file").onchange = (e) => { if (e.target.files[0]) upload(e.target.files[0]); e.target.value = ""; };
