@@ -52,6 +52,10 @@ class AgentSettings(BaseModel):
     force_visual: bool = True         # a request for a chart / diagram / dashboard, or "explain how X works", MUST end in make_chart or show_visual
     visual_request: str = ""          # your own regular expression for "this request wants a picture" ("" = the built-in one in agent/graph.py)
     history_tokens: int = 4000        # most tokens of conversation sent to the model per call; older turns are left out (0 = send everything)
+    mcp_commands: list[str] = ["python", "python3", "npx", "uvx", "node", "uv"]   # programs an MCP server may be started with (stdio). [] = switch starting programs off
+    mcp_token_budget: int = 1500      # most tokens all MCP tool definitions together may add to every request (Groq free tier: 0 = no limit if you use Gemini or a paid plan)
+    mcp_connect_timeout_s: int = 60   # seconds to wait for a server to start and answer (the first start of an npx / uvx program downloads it)
+    mcp_call_timeout_s: int = 60      # seconds one MCP tool call may take
     tools: list[str] = ["web_search", "search_documents", "search_knowledge", "calculator", "current_time", "update_plan", "remember", "propose_lesson", "look_at_image", "analyze_data", "write_file", "make_chart", "show_visual"]
     skills: list[str] = []
     system_prompt: str = "You are a helpful assistant."

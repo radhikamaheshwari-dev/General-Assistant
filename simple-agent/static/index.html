@@ -64,6 +64,14 @@
   #log .bad { color: #c92a2a; }
   #open-tools { margin: 0 12px 12px; padding: 9px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; }
   #open-tools:hover { background: #f0f2f6; }
+  #open-mcp { margin: 0 12px 12px; padding: 9px; border: 1px solid #c9ccd4; border-radius: 8px; background: #fff; cursor: pointer; font: inherit; }
+  #open-mcp:hover { background: #f0f2f6; }
+  .badge.ok { background: #e6f4ea; color: #1e7a34; } .badge.warn { background: #fff4e0; color: #9a5b00; } .badge.bad { background: #fdecec; color: #a61e1e; }
+  .server .cmd { font: 12px ui-monospace, Menlo, monospace; color: #5b6272; margin-top: 4px; word-break: break-all; }
+  .server ul { margin: 8px 0 0; padding-left: 18px; font-size: 13px; } .server li { margin: 2px 0; }
+  .server li code { font-weight: 600; }
+  #mcp-msg { margin-top: 8px; font-size: 13px; } #mcp-msg.error { color: #c92a2a; } #mcp-msg.ok { color: #1e7a34; }
+  #mcp-dialog textarea { width: 100%; box-sizing: border-box; font: 12px/1.4 ui-monospace, Menlo, monospace; }
   dialog { width: min(860px, 94vw); max-height: 90vh; border: 0; border-radius: 14px; padding: 0; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
   dialog::backdrop { background: rgba(20, 24, 36, .45); }
   .dlg-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid #e3e5ea; position: sticky; top: 0; background: #fff; }
@@ -121,6 +129,7 @@
   <h1>Simple LangGraph agent</h1>
   <button id="new">+ New conversation</button>
   <button id="open-tools">🔧 Tools</button>
+  <button id="open-mcp">🔌 MCP servers</button>
   <button id="open-memory">🧠 Memory</button>
   <button id="open-kb">📚 Knowledge</button>
   <div id="threads"></div>
@@ -222,6 +231,33 @@
     <h3>What will be registered (JSON schema)</h3>
     <pre id="preview"></pre>
     <p style="margin-top:12px"><button class="primary" id="register">Register tool</button> <span id="tool-msg"></span></p>
+  </div>
+</dialog>
+
+<dialog id="mcp-dialog">
+  <div class="dlg-head"><h2>MCP servers</h2><button id="close-mcp">Close</button></div>
+  <div class="dlg-body">
+    <p class="hint" style="margin-top:0">An MCP server is another program that offers tools (files, time, databases, your own). Add one and the model can use its tools from your next message; remove it and they are gone. No restart.</p>
+    <div id="mcp-list"></div>
+
+    <h3>Add a server</h3>
+    <p class="hint">Examples: <a href="#" id="mcp-ex-time">an off-the-shelf server (time)</a> · <a href="#" id="mcp-ex-demo">my demo server (starts a program)</a> · <a href="#" id="mcp-ex-http">my demo server (web address + password)</a></p>
+    <div class="grid">
+      <label>Name</label><input type="text" id="mcp-name" placeholder="time">
+      <label>How to reach it</label>
+      <select id="mcp-transport"><option value="stdio">Start a program on this computer (stdio)</option><option value="http">Connect to a web address (streamable HTTP)</option></select>
+      <label class="mcp-stdio">Program</label><input type="text" id="mcp-command" class="mcp-stdio" placeholder="python   (or npx, uvx, node)">
+      <label class="mcp-stdio">Arguments</label><textarea id="mcp-args" class="mcp-stdio" rows="3" placeholder="one per line, for example:&#10;-m&#10;mcp_server_time"></textarea>
+      <label class="mcp-stdio">Environment</label><textarea id="mcp-env" class="mcp-stdio" rows="2" placeholder="optional, one per line:  NAME=${VALUE_IN_DOT_ENV}"></textarea>
+      <label class="mcp-http">Web address</label><input type="text" id="mcp-url" class="mcp-http" placeholder="http://127.0.0.1:8801/mcp">
+      <label class="mcp-http">Headers</label><textarea id="mcp-headers" class="mcp-http" rows="2" placeholder="optional, one per line:  Authorization: Bearer ${MY_KEY}"></textarea>
+      <label>Ask before</label>
+      <select id="mcp-approval"><option value="auto">every tool that is not read-only (recommended)</option><option value="always">every tool</option><option value="never">no tool</option></select>
+      <label>Only these tools</label><input type="text" id="mcp-tools" placeholder="optional: names separated by commas (empty = all of them)">
+    </div>
+    <p class="hint">Keep secrets out of the page: write <code>${MY_KEY}</code> and put <code>MY_KEY=…</code> in <code>.env</code> (then restart once so it is read). A program you start here runs on the computer that runs this app, with your permissions: add only programs you trust.
+      Every tool you switch on is sent to the model with every question, so a free Groq plan only has room for a few (the server is refused if it does not fit, and says how many tokens it would add).</p>
+    <p style="margin-top:12px"><button class="primary" id="mcp-add">Add server</button> <span id="mcp-msg"></span></p>
   </div>
 </dialog>
 
@@ -769,11 +805,13 @@ function renderPreview() { $("preview").textContent = JSON.stringify(toolSpec(),
 function toolCard(tool) {
   const props = Object.entries(tool.parameters?.properties || {});
   const card = el("div", { className: "tool" });
+  const label = tool.source === "http" ? `${tool.method} API` : tool.source === "mcp" ? `MCP · ${tool.server}` : "from tools/ folder";
   const top = el("div", { className: "top" }, el("span", { className: "name", textContent: tool.name }),
-    el("span", { className: "badge" + (tool.source === "http" ? " http" : ""), textContent: tool.source === "http" ? `${tool.method} API` : "from tools/ folder" }));
+    el("span", { className: "badge" + (tool.source === "http" ? " http" : ""), textContent: label }));
+  if (tool.source === "mcp" && tool.needs_approval) top.append(el("span", { className: "badge warn", textContent: "asks you first" }));
   card.append(top, el("div", { className: "desc", textContent: tool.description.split("\n")[0] }));
-  if (tool.source === "http") {
-    card.append(el("div", { className: "desc", textContent: tool.url }));
+  if (tool.source === "http" || tool.source === "mcp") {
+    if (tool.source === "http") card.append(el("div", { className: "desc", textContent: tool.url }));
     const box = el("div", { className: "testbox" }, el("div", { className: "hint", textContent: "Call it once yourself with these arguments:" }));
     const inputs = {};
     const line = el("div", { className: "row" });
@@ -794,14 +832,17 @@ function toolCard(tool) {
     const test = el("button", { textContent: "Test" });
     test.onclick = () => { box.hidden = !box.hidden; };
     box.hidden = true;
-    const del = el("button", { textContent: "Remove", className: "danger" });
-    del.onclick = async () => {
-      if (!confirm(`Remove the tool ${tool.name}?`)) return;
-      await api(`/api/tools/${tool.name}`, { method: "DELETE" });
-      addLog(`Tool ${tool.name} removed`);
-      await refreshTools();
-    };
-    top.append(test, del);
+    top.append(test);
+    if (tool.source === "http") {
+      const del = el("button", { textContent: "Remove", className: "danger" });
+      del.onclick = async () => {
+        if (!confirm(`Remove the tool ${tool.name}?`)) return;
+        await api(`/api/tools/${tool.name}`, { method: "DELETE" });
+        addLog(`Tool ${tool.name} removed`);
+        await refreshTools();
+      };
+      top.append(del);
+    }
     card.append(box);
   } else if (props.length) {
     card.append(el("div", { className: "desc", textContent: "arguments: " + props.map(([n]) => n).join(", ") }));
@@ -837,6 +878,90 @@ function fillExample(e) {
   headerRow({ name: "Accept", value: "application/vnd.github+json" });
   renderPreview();
 }
+// ---- MCP servers: list, add, refresh, remove (R4) -----------------------------------------------------
+const lines = (text) => text.split("\n").map(x => x.trim()).filter(Boolean);
+function mcpSpec() {                                // the form -> the JSON that POST /api/mcp receives
+  const spec = { name: $("mcp-name").value.trim(), transport: $("mcp-transport").value, approval: $("mcp-approval").value,
+                 tools: $("mcp-tools").value.split(",").map(x => x.trim()).filter(Boolean) };
+  if (spec.transport === "stdio") {
+    spec.command = $("mcp-command").value.trim(); spec.args = lines($("mcp-args").value); spec.env = {};
+    for (const l of lines($("mcp-env").value)) { const i = l.indexOf("="); if (i > 0) spec.env[l.slice(0, i).trim()] = l.slice(i + 1).trim(); }
+  } else {
+    spec.url = $("mcp-url").value.trim(); spec.headers = {};
+    for (const l of lines($("mcp-headers").value)) { const i = l.indexOf(":"); if (i > 0) spec.headers[l.slice(0, i).trim()] = l.slice(i + 1).trim(); }
+  }
+  return spec;
+}
+function showTransport() {
+  const http = $("mcp-transport").value === "http";
+  for (const n of document.querySelectorAll(".mcp-stdio")) n.hidden = http;
+  for (const n of document.querySelectorAll(".mcp-http")) n.hidden = !http;
+}
+function serverCard(s) {
+  const card = el("div", { className: "tool server" });
+  const connected = s.status === "connected";
+  const top = el("div", { className: "top" }, el("span", { className: "name", textContent: s.name }),
+    el("span", { className: "badge", textContent: s.transport === "stdio" ? "program (stdio)" : "web address (HTTP)" }),
+    el("span", { className: "badge " + (connected ? "ok" : s.status.startsWith("stopped") ? "bad" : ""), textContent: s.status.split(":")[0] }),
+    el("span", { className: "badge", textContent: `${s.tools.length} tools · about ${s.tokens} tokens per question` }));
+  const refresh = el("button", { textContent: "Refresh" });
+  refresh.title = "Reconnect and copy the server's tool list again";
+  refresh.onclick = async () => { try { await api(`/api/mcp/${s.name}/refresh`, { method: "POST" }); addLog(`MCP server ${s.name} refreshed`); await refreshMcp(); } catch (e) { alert(e.message); } };
+  const del = el("button", { textContent: "Remove", className: "danger" });
+  del.onclick = async () => {
+    if (!confirm(`Remove the MCP server ${s.name}? Its tools disappear from the next message.`)) return;
+    await api(`/api/mcp/${s.name}`, { method: "DELETE" });
+    addLog(`MCP server ${s.name} removed. Its tools are no longer offered to the model.`);
+    await refreshMcp(); await refreshInfo();
+  };
+  top.append(refresh, del);
+  const where = s.transport === "stdio" ? [s.command, ...s.args].join(" ") : s.url;
+  card.append(top, el("div", { className: "cmd", textContent: where }));
+  const extra = [...Object.entries(s.headers).map(([k, v]) => `${k}: ${v}`), ...Object.entries(s.env).map(([k, v]) => `${k}=${v}`)];
+  if (extra.length) card.append(el("div", { className: "cmd", textContent: extra.join("   ") }));
+  if (s.status.includes(":")) card.append(el("div", { className: "desc", textContent: s.status }));
+  const ul = el("ul");
+  for (const t of s.tools) {
+    ul.append(el("li", {}, el("code", { textContent: t.name }), " — " + t.description + "  ",
+      el("span", { className: "badge " + (t.needs_approval ? "warn" : "ok"), textContent: t.needs_approval ? "asks you first" : "runs on its own" })));
+  }
+  card.append(ul);
+  return card;
+}
+async function refreshMcp() {
+  const servers = await api("/api/mcp");
+  $("mcp-list").replaceChildren(...(servers.length ? servers.map(serverCard) : [el("p", { className: "hint", textContent: "No MCP servers yet." })]));
+}
+async function refreshInfo() {
+  const cfg = await api("/api/config");
+  $("info").textContent = `${cfg.provider} · ${cfg.model}  |  tools: ${cfg.tools.map(t => t.name).join(", ")}  |  skills: ${cfg.skills.join(", ") || "none"}`;
+}
+async function addMcp() {
+  const msg = $("mcp-msg"), button = $("mcp-add");
+  msg.className = ""; msg.textContent = "connecting … (the first start of a program that is downloaded can take a minute)"; button.disabled = true;
+  try {
+    const r = await api("/api/mcp", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(mcpSpec()) });
+    button.disabled = false;
+    msg.className = "ok"; msg.textContent = `Added ${r.name}: ${r.tools.length} tools. The model can use them from your next message.`;
+    addLog(`MCP server ${r.name} added with ${r.tools.length} tools (${r.tools.map(t => t.name).join(", ")}), about ${r.tokens} tokens per question. They are offered to the model from the next message.`);
+    await refreshMcp(); await refreshInfo();
+  } catch (e) { msg.className = "error"; msg.textContent = "⚠ " + e.message; }
+  button.disabled = false;
+}
+function fillMcp(e, spec) {
+  e.preventDefault();
+  $("mcp-name").value = spec.name; $("mcp-transport").value = spec.transport; showTransport();
+  $("mcp-command").value = spec.command || ""; $("mcp-args").value = (spec.args || []).join("\n"); $("mcp-env").value = spec.env || "";
+  $("mcp-url").value = spec.url || ""; $("mcp-headers").value = spec.headers || ""; $("mcp-tools").value = spec.tools || "";
+}
+$("open-mcp").onclick = async () => { $("mcp-dialog").showModal(); showTransport(); await refreshMcp(); };
+$("close-mcp").onclick = () => $("mcp-dialog").close();
+$("mcp-transport").onchange = showTransport;
+$("mcp-add").onclick = addMcp;
+$("mcp-ex-time").onclick = (e) => fillMcp(e, { name: "time", transport: "stdio", command: "python", args: ["-m", "mcp_server_time"] });
+$("mcp-ex-demo").onclick = (e) => fillMcp(e, { name: "demo", transport: "stdio", command: "python", args: ["servers/demo_mcp.py"] });
+$("mcp-ex-http").onclick = (e) => fillMcp(e, { name: "web", transport: "http", url: "http://127.0.0.1:8801/mcp", headers: "Authorization: Bearer ${DEMO_MCP_TOKEN}" });
+
 $("open-tools").onclick = async () => { $("tools-dialog").showModal(); await refreshTools(); renderPreview(); };
 $("close-tools").onclick = () => $("tools-dialog").close();
 $("add-param").onclick = () => { paramRow(); renderPreview(); };

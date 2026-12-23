@@ -41,6 +41,11 @@ agent:
                                   # prompt and tool definitions already use about 2,000 of them. Raise it for Gemini or a paid plan; 0 = send everything.
   summarize_history: true         # when a conversation outgrows history_tokens, the chat model writes a short SUMMARY of the older turns and that is
                                   # sent instead of them (one extra model call, only when needed). false = older turns are just left out
+  mcp_commands: [python, python3, npx, uvx, node, uv]   # R4: programs an MCP server may be started with from the page / API. [] = switch starting programs off (http servers still work)
+  mcp_token_budget: 1500          # most tokens all MCP tool definitions together may add to EVERY request. Groq's free tier refuses a request over about 8,000 tokens.
+                                  # A server that does not fit is refused with a hint to switch on fewer of its tools. 0 = no limit (Gemini or a paid plan)
+  mcp_connect_timeout_s: 60       # seconds to wait for an MCP server to start and answer (the first start of an npx / uvx program downloads it)
+  mcp_call_timeout_s: 60          # seconds one MCP tool call may take
   tools:                          # which files from tools/ are switched on, by tool name
     - web_search
     - search_documents

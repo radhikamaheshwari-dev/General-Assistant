@@ -9,6 +9,9 @@ langchain-google-genai>=4.0
 langchain-ollama>=1.0
 langchain-text-splitters>=1.0
 qdrant-client>=1.15
+# MCP servers (R4): needs mcp 2.x. Python 3.10 gets 2.3, Python 3.11+ gets the newest 2.x
+mcp>=2.3,<3
+mcp-server-time>=2026.1       # an off-the-shelf MCP server (by the MCP project): the R4 demo and its test use it
 # Files and internet search
 pypdf>=5.0
 reportlab>=4.0            # writes the .pdf files the agent creates (agent/pdf.py)

@@ -16,6 +16,10 @@
   GET  /api/tools                    every tool the model is offered (from config.yaml and registered ones)
   POST /api/tools                    register an HTTP API as a tool, described by a JSON schema (usable from the next message)
   DELETE /api/tools/{name}           remove a registered tool
+  GET  /api/mcp                      the MCP servers (R4): status, tools, estimated tokens
+  POST /api/mcp                      add an MCP server (stdio command, or streamable-HTTP url + headers); usable from the next message
+  DELETE /api/mcp/{name}             remove an MCP server (its tools disappear from the next message)
+  POST /api/mcp/{name}/refresh       reconnect and copy the server's tool list again
   POST /api/tools/{name}/test        call a registered tool once yourself, to check it works
   GET  /api/kb                       the knowledge bases, their documents and chunk counts
   POST /api/kb                       create a knowledge base  {"name": "..."}
@@ -34,6 +38,7 @@ import json
 import logging
 import re
 import time
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import quote
 
@@ -49,6 +54,7 @@ from agent.datafiles import DATA, profile, read_tables
 from agent.documents import ALLOWED, IMAGES, DocumentStore, sniff_image
 from agent.graph import build_agent
 from agent.http_tools import CustomTools, public
+from agent.mcp_servers import McpServers
 from agent.knowledge import KnowledgeBase
 from agent.models import make_embeddings
 from agent.registry import SKILLS_DIR, TOOLS_DIR
@@ -82,6 +88,18 @@ class ToolIn(BaseModel):
     url: str
     parameters: dict = {}                 # a JSON schema: {"type": "object", "properties": {...}, "required": [...]}
     headers: dict[str, str] = {}
+
+
+class McpIn(BaseModel):
+    name: str
+    transport: str = ""                   # "stdio" or "http" (guessed from url / command when empty)
+    command: str = ""                     # stdio: the program to start, for example python or npx
+    args: list[str] = []                  # stdio: its arguments
+    env: dict[str, str] = {}              # stdio: environment variables for the program, values may be ${NAME} from .env
+    url: str = ""                         # http: the server's address, usually ending in /mcp
+    headers: dict[str, str] = {}          # http: for example {"Authorization": "Bearer ${MY_KEY}"}
+    approval: str = "auto"                # auto: ask before every tool that is not read-only | always | never
+    tools: list[str] = []                 # switch on only these tools of the server (empty = all)
 
 
 class KbIn(BaseModel):
@@ -141,9 +159,22 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
     load_configured_knowledge(settings, kb)                       # knowledge bases that config.yaml asks for ("knowledge:")
     agent = build_agent(settings, llm=llm, tools_dir=tools_dir, skills_dir=skills_dir, vision_llm=vision_llm)
     custom = CustomTools(settings.db_path)
+    mcp = McpServers(settings.db_path, settings.agent.mcp_commands, settings.agent.mcp_token_budget,
+                     settings.agent.mcp_connect_timeout_s, settings.agent.mcp_call_timeout_s)
     runlog = RunLog(settings.db_path)
 
-    app = FastAPI(title="Simple LangGraph agent")
+    def registered_tools():
+        """Every tool added while running: HTTP APIs (R3) and MCP servers (R4)."""
+        return custom.tools() + mcp.tools()
+    agent.use_tools(registered_tools())
+
+    @asynccontextmanager
+    async def lifespan(app):
+        yield
+        mcp.close_all()                                          # stop the programs this app started
+
+    app = FastAPI(title="Simple LangGraph agent", lifespan=lifespan)
+    app.state.mcp = mcp
     app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
 
     def need_thread(thread_id: str):
@@ -169,6 +200,9 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
         for t in agent.tools:
             if t.name in registered:
                 out.append(public(registered[t.name]))
+            elif (t.metadata or {}).get("mcp_server"):
+                out.append({"name": t.name, "description": t.description, "source": "mcp", "server": t.metadata["mcp_server"],
+                            "needs_approval": bool(t.metadata.get("needs_approval")), "parameters": {"type": "object", "properties": t.args}})
             else:
                 out.append({"name": t.name, "description": t.description, "source": "file",
                             "parameters": {"type": "object", "properties": t.args}})
@@ -180,14 +214,50 @@ def create_app(settings=None, llm=None, embeddings=None, client=None, tools_dir=
             spec = custom.add(body.model_dump(), taken={t.name for t in agent.tools})
         except ValueError as e:
             raise HTTPException(400, str(e))
-        agent.use_tools(custom.tools())                          # the next message can already use it
+        agent.use_tools(registered_tools())                      # the next message can already use it
         return public(spec)
 
     @app.delete("/api/tools/{name}")
     def delete_tool(name: str):
         if not custom.remove(name):
-            raise HTTPException(404, "No registered tool with that name (tools from config.yaml are removed there)")
-        agent.use_tools(custom.tools())
+            raise HTTPException(404, "No registered tool with that name (tools from config.yaml are removed there; a tool of an MCP server goes with its server: DELETE /api/mcp/<server>)")
+        agent.use_tools(registered_tools())
+        return {"deleted": name}
+
+    # ---- MCP servers (R4): add, list, refresh and remove while the app runs ---------------------------------
+    @app.get("/api/mcp")
+    def list_mcp():
+        return mcp.listing()
+
+    @app.post("/api/mcp", status_code=201)
+    def add_mcp(body: McpIn):
+        try:
+            done = mcp.add(body.model_dump(), taken={t.name for t in agent.tools})
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except Exception as e:                                   # anything unexpected is still shown, not a blank 500
+            raise HTTPException(400, f"{type(e).__name__}: {e}")
+        agent.use_tools(registered_tools())                      # the next message can already use its tools
+        log.info(f"MCP server '{done['name']}' added: {len(done['tools'])} tools, about {done['tokens']} tokens per request")
+        return done
+
+    @app.post("/api/mcp/{name}/refresh")
+    def refresh_mcp(name: str):
+        try:
+            done = mcp.refresh(name, taken={t.name for t in agent.tools})
+        except KeyError:
+            raise HTTPException(404, "No MCP server with that name")
+        except Exception as e:
+            raise HTTPException(400, str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}")
+        agent.use_tools(registered_tools())
+        return done
+
+    @app.delete("/api/mcp/{name}")
+    def delete_mcp(name: str):
+        if not mcp.remove(name):
+            raise HTTPException(404, "No MCP server with that name")
+        agent.use_tools(registered_tools())                      # its tools are gone from the next message
+        log.info(f"MCP server '{name}' removed")
         return {"deleted": name}
 
     @app.post("/api/tools/{name}/test")

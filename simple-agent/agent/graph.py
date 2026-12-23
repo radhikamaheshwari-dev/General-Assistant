@@ -13,6 +13,7 @@
   stop  : only when the answer has used more than agent.max_tokens; ends the answer with a short explanation
   (agent.max_steps, the most tool rounds in one answer, is enforced by LangGraph's recursion limit in Agent.stream)
 """
+import json
 import logging
 import re
 import os
@@ -22,6 +23,7 @@ from urllib.parse import quote
 
 from langchain_core.messages import (AIMessage, AIMessageChunk, HumanMessage, SystemMessage, ToolMessage)
 from langchain_core.runnables import RunnableConfig
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
@@ -117,6 +119,17 @@ def render_for_summary(m) -> str:
 def covered_end(messages, covers_id) -> int:
     """Index (in `messages`, which has no summary message) of the last message the summary already covers; -1 if none."""
     return next((i for i, m in enumerate(messages) if covers_id and m.id == covers_id), -1)
+
+
+def definition_tokens(tools) -> int:
+    """About how many tokens these tools' definitions add to EVERY request (3.5 characters per token: JSON costs more than prose)."""
+    return sum(-(-len(json.dumps(convert_to_openai_tool(t))) * 2 // 7) for t in tools)
+
+
+def history_for(base: int, extra) -> int:
+    """Tools added while running (R3 / R4) are sent with every request, so the conversation gets that many tokens less room:
+    the whole request then stays the same size. Never below 1,500 (or below `base`, if that is already smaller). 0 = no limit."""
+    return max(min(base, 1500), base - definition_tokens(extra)) if base else 0
 
 
 def fit_history(messages, budget: int):
@@ -448,6 +461,8 @@ class Agent:
     history_tokens = 0                    # most tokens of conversation sent to the model (0 = all); set by build_agent
     summarizer = None                     # function(system, text) -> summary text, written by the chat model (None = just drop old turns)
 
+    history_base = 0                      # history_tokens from config.yaml, before the cost of tools added while running is taken off
+
     def __init__(self, graph, max_steps: int, tools=(), rebuild=None):
         self.graph, self.max_steps, self.base_tools, self.extra_tools, self._rebuild = graph, max_steps, list(tools), [], rebuild
 
@@ -461,6 +476,7 @@ class Agent:
         checkpointer, so the very next message can already use a tool that was registered a moment ago."""
         taken = {t.name for t in self.base_tools}
         self.extra_tools = [t for t in extra if t.name not in taken]
+        self.history_tokens = history_for(self.history_base, self.extra_tools)
         if self._rebuild:
             self.graph = self._rebuild(self.extra_tools)
 
@@ -793,13 +809,13 @@ def build_agent(settings: Settings, llm=None, tools_dir=TOOLS_DIR, skills_dir=SK
         return made[0]
 
     def rebuild(extra):
-        return build_graph(llm, tools + extra, prompt, saver, settings.agent.max_tokens, mem.block, settings.agent.history_tokens, settings.agent.approve,
+        return build_graph(llm, tools + extra, prompt, saver, settings.agent.max_tokens, mem.block, history_for(settings.agent.history_tokens, extra), settings.agent.approve,
                            re.compile(settings.agent.file_request or FILE_REQUEST, re.I) if settings.agent.force_file else None,
                            re.compile(settings.agent.visual_request or VISUAL_REQUEST, re.I) if settings.agent.force_visual else None)
 
     agent = Agent(rebuild([]), settings.agent.max_steps, tools, rebuild)
     agent.max_tokens, agent.memory = settings.agent.max_tokens, mem
-    agent.history_tokens = settings.agent.history_tokens
+    agent.history_base = agent.history_tokens = settings.agent.history_tokens
     if settings.agent.summarize_history:             # the chat model also writes the summary of the older part of a long conversation
         agent.summarizer = lambda system, user: text_of(llm.invoke([SystemMessage(system), HumanMessage(user)]).content)
     agent.outputs = outputs_module.OutputStore(settings.db_path.parent / "outputs")      # files the agent creates, after approval (R20)
